@@ -363,6 +363,7 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
       });
 
       const offlinePathMap = new Map<string, string>();
+      const downloadedCssQueue: Array<{ url: string; relAsset: string; cssText: string }> = [];
       const assetQueue = [...assetUrls];
 
       while (assetQueue.length > 0) {
@@ -399,6 +400,7 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
           } else if (resType === 'css') {
             const cssText = assetRes.bodyBuffer.toString('utf8');
             stylesheetContents.set(assetUrl, cssText);
+            downloadedCssQueue.push({ url: assetRes.finalUrl, relAsset, cssText });
             // Extract CSS url(...) and @import dependencies
             const cssRefs = [
               ...cssText.matchAll(/url\(\s*['"]?([^'")\s]+)['"]?\s*\)/gi),
@@ -444,7 +446,46 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
         }
       }
 
-      // Rewrite offline HTML asset references relative to offline/pages/...
+      // Rewrite CSS url(...) and @import in offline/css/*.css to point to captured offline assets
+      if (!config.skipOfflineWrite) {
+        for (const cssItem of downloadedCssQueue) {
+          const cssDirPosix = path.posix.dirname(cssItem.relAsset);
+          let rewrittenCss = cssItem.cssText.replace(
+            /url\(\s*(['"]?)([^'")\s]+)\1\s*\)/gi,
+            (full, quote: string, ref: string) => {
+              if (!ref || ref.startsWith('data:') || ref.startsWith('blob:')) return full;
+              try {
+                const abs = new URL(ref, cssItem.url).toString();
+                const mapped = offlinePathMap.get(abs);
+                if (mapped) {
+                  return `url(${quote}${path.posix.relative(cssDirPosix, mapped)}${quote})`;
+                }
+              } catch {
+                // ignore
+              }
+              return full;
+            }
+          );
+          rewrittenCss = rewrittenCss.replace(
+            /@import\s+(['"])([^'"]+)\1/gi,
+            (full, quote: string, ref: string) => {
+              try {
+                const abs = new URL(ref, cssItem.url).toString();
+                const mapped = offlinePathMap.get(abs);
+                if (mapped) {
+                  return `@import ${quote}${path.posix.relative(cssDirPosix, mapped)}${quote}`;
+                }
+              } catch {
+                // ignore
+              }
+              return full;
+            }
+          );
+          writeWorkspaceFile(config.workspaceDir, path.posix.join('offline', cssItem.relAsset), rewrittenCss);
+        }
+      }
+
+      // Rewrite offline HTML asset references and internal page links relative to offline/pages/...
       const $offline = cheerio.load(html);
       const pageDirPosix = path.posix.dirname(localRel);
       const rewriteAttr = (selector: string, attr: string) => {
@@ -464,8 +505,26 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
       };
       rewriteAttr('link[rel="stylesheet"]', 'href');
       rewriteAttr('link[rel*="icon"]', 'href');
+      rewriteAttr('link[rel="preload"], link[rel="modulepreload"], link[rel="prefetch"]', 'href');
       rewriteAttr('script[src]', 'src');
       rewriteAttr('img[src]', 'src');
+      rewriteAttr('video[src], video[poster], audio[src], track[src], source[src]', 'src');
+      rewriteAttr('video[poster]', 'poster');
+
+      // Rewrite internal <a> links to local offline HTML paths
+      $offline('a[href]').each((_idx, el) => {
+        const rawHref = $offline(el).attr('href');
+        if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('mailto:') || rawHref.startsWith('tel:')) return;
+        try {
+          const resolved = new URL(rawHref, finalUrl);
+          if (resolved.origin === rootOrigin && (resolved.protocol === 'http:' || resolved.protocol === 'https:')) {
+            const targetRel = urlToRelativeHtmlPath(canonicalizeUrl(resolved.toString()));
+            $offline(el).attr('href', path.posix.relative(pageDirPosix, targetRel));
+          }
+        } catch {
+          // ignore
+        }
+      });
 
       if (!config.skipOfflineWrite) {
         let offlineHtml = $offline.html();

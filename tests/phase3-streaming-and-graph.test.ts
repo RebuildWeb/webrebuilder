@@ -73,6 +73,17 @@ describe('Streaming ZIP, Async Jobs, Dependency Graph & Multi-Page Reconstructio
     expect(fs.existsSync(path.join(ws, 'reconstructed/pages/about/index.html'))).toBe(true);
     expect(fs.existsSync(path.join(ws, 'reconstructed/RECONSTRUCTION_NOTICE.md'))).toBe(true);
 
+    // Verify offline CSS url()/@import and internal <a href> link rewriting
+    const offlineIndex = fs.readFileSync(path.join(ws, 'offline/pages/index.html'), 'utf8');
+    expect(offlineIndex).toContain('href="about/index.html"');
+    const offlineCssFiles = fs.readdirSync(path.join(ws, 'offline/css'));
+    expect(offlineCssFiles.length).toBeGreaterThan(0);
+    const offlineSiteCss = offlineCssFiles
+      .map((f) => fs.readFileSync(path.join(ws, 'offline/css', f), 'utf8'))
+      .join('\n');
+    expect(offlineSiteCss).toContain('../images/');
+    expect(offlineSiteCss).not.toContain('url("/images/hero.png")');
+
     // Streaming ZIP export
     const exportRes = await app.request(`/v1/captures/${created.id}/export`);
     expect(exportRes.status).toBe(200);
@@ -151,6 +162,8 @@ describe('Streaming ZIP, Async Jobs, Dependency Graph & Multi-Page Reconstructio
     const reloaded = restarted.getJob(created.id);
     expect(reloaded).toBeDefined();
     expect(reloaded?.status).toBe('completed');
+    expect(reloaded?.manifest?.pages.length).toBeGreaterThan(0);
+    expect(reloaded?.technologyReport?.primaryStack.frontend).toBe('Vanilla HTML/CSS/JS');
   });
 
   it('merges consecutive User-agent lines in robots.txt and parses HTTP-date Retry-After', () => {

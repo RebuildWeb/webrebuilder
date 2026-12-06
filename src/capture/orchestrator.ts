@@ -106,6 +106,24 @@ export class CaptureOrchestrator {
     }>;
     for (const r of rows) {
       if (!fs.existsSync(r.workspace_dir)) continue;
+      const readJson = <T>(rel: string): T | undefined => {
+        const p = path.join(r.workspace_dir, rel);
+        if (!fs.existsSync(p)) return undefined;
+        try {
+          return JSON.parse(fs.readFileSync(p, 'utf8')) as T;
+        } catch {
+          return undefined;
+        }
+      };
+
+      const manifest = readJson<CaptureManifest>('manifest.json');
+      const technologyReport = readJson<TechnologyReport>('reports/technology-report.json');
+      const languageReport = readJson<LanguageReport>('reports/language-report.json');
+      const designSystem = readJson<DesignSystemReport>('reports/design-system.json');
+      const apiMapReport = readJson<ApiMapReport>('reports/api-map.json');
+      const qualityReport = readJson<QualityReport>('reports/quality-report.json');
+      const harLog = readJson<HarLog>('reports/network.har');
+
       this.jobs.set(r.id, {
         id: r.id,
         ownerId: r.owner_id,
@@ -115,11 +133,18 @@ export class CaptureOrchestrator {
         tags: JSON.parse(r.tags_json) as string[],
         createdAt: r.created_at,
         updatedAt: r.updated_at,
+        ...(manifest ? { manifest } : {}),
+        ...(technologyReport ? { technologyReport } : {}),
+        ...(languageReport ? { languageReport } : {}),
+        ...(designSystem ? { designSystem } : {}),
+        ...(apiMapReport ? { apiMapReport } : {}),
+        ...(qualityReport ? { qualityReport } : {}),
+        ...(harLog ? { harLog } : {}),
         progress: {
           phase: r.status,
           message: `Loaded persisted job (${r.status})`,
-          pagesCaptured: 0,
-          assetsCaptured: 0
+          pagesCaptured: manifest?.pages.length ?? 0,
+          assetsCaptured: manifest?.assets.length ?? 0
         }
       });
     }
@@ -286,6 +311,8 @@ export class CaptureOrchestrator {
 
       let networkObservations = [] as Awaited<ReturnType<typeof runBrowserCapture>>['networkObservations'];
       let browserPagesVisited: string[] = [];
+      let browserDomByUrl: Record<string, string> = {};
+      let browserConsoleErrors: string[] = [];
       let behaviorsRun: Awaited<ReturnType<typeof runBrowserCapture>>['behaviors'] = [];
       let bannersDismissed: string[] = [];
 
@@ -299,6 +326,8 @@ export class CaptureOrchestrator {
         networkObservations = browserRes.networkObservations;
         job.screenshots = browserRes.screenshots;
         browserPagesVisited = browserRes.pagesVisited;
+        browserDomByUrl = browserRes.finalDomHtmlByUrl;
+        browserConsoleErrors = browserRes.consoleErrors;
         behaviorsRun = browserRes.behaviors;
         bannersDismissed = browserRes.bannersDismissed;
       }
@@ -317,7 +346,7 @@ export class CaptureOrchestrator {
 
       const pagesList = crawl.manifest.pages.map((p) => ({
         url: p.canonicalUrl,
-        html: crawl.pageContents.get(p.canonicalUrl) ?? '',
+        html: browserDomByUrl[p.canonicalUrl] ?? crawl.pageContents.get(p.canonicalUrl) ?? '',
         headers: p.headers
       }));
       const scriptsList = [...crawl.scriptContents.entries()].map(([url, content]) => ({ url, content }));
@@ -489,6 +518,7 @@ export class CaptureOrchestrator {
           .filter((u) => !browserPagesVisited.includes(u)),
         behaviorsRun,
         bannersDismissed,
+        consoleErrors: browserConsoleErrors,
         fidelity,
         skippedOrFailedResources: crawl.manifest.missingResources,
         cannotReproduce: [

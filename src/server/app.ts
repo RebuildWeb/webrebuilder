@@ -453,6 +453,22 @@ export function createApp(config: ServerConfig): Hono {
     return c.json(job.harLog ?? { log: { version: '1.2', entries: [] } });
   });
 
+  app.get('/v1/captures/:id/screenshots', (c) => {
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
+    return c.json({ screenshots: job.screenshots ?? [] });
+  });
+
+  app.post('/v1/captures/:id/resume', async (c) => {
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
+    if (job.status === 'completed') {
+      return c.json({ id: job.id, status: job.status, message: 'Already completed' });
+    }
+    await config.orchestrator.executeJob(job);
+    return c.json({ id: job.id, status: job.status });
+  });
+
   app.get('/v1/captures/:id/export', (c) => {
     const { job, errorResponse } = getOwnedJob(c);
     if (errorResponse || !job) return errorResponse!;

@@ -218,6 +218,18 @@ const reactViteAdapter: ProjectGeneratorAdapter = {
         `export default function App() {\n  return <main><h1>${summary.h1.replace(/</g, '&lt;')}</h1></main>;\n}\n`
       )
     );
+    for (const extraPage of input.pages.slice(1)) {
+      const slug = urlToRouteSlug(extraPage.url);
+      if (!slug) continue;
+      const pSum = extractPageSummary(extraPage);
+      files.push(
+        writeOut(
+          input.workspaceDir,
+          `src/pages/${slug}.tsx`,
+          `export default function Page() {\n  return <main><h1>${pSum.h1.replace(/</g, '&lt;')}</h1><p>${pSum.bodySnippet.replace(/</g, '&lt;')}</p></main>;\n}\n`
+        )
+      );
+    }
     files.push(...buildLocalesFiles(input.workspaceDir, input.languageReport, summary));
 
     return {
@@ -268,6 +280,18 @@ const vueViteAdapter: ProjectGeneratorAdapter = {
         `<template>\n  <main><h1>${summary.h1.replace(/</g, '&lt;')}</h1></main>\n</template>\n`
       )
     );
+    for (const extraPage of input.pages.slice(1)) {
+      const slug = urlToRouteSlug(extraPage.url);
+      if (!slug) continue;
+      const pSum = extractPageSummary(extraPage);
+      files.push(
+        writeOut(
+          input.workspaceDir,
+          `src/pages/${slug}.vue`,
+          `<template>\n  <main><h1>${pSum.h1.replace(/</g, '&lt;')}</h1><p>${pSum.bodySnippet.replace(/</g, '&lt;')}</p></main>\n</template>\n`
+        )
+      );
+    }
     files.push(...buildLocalesFiles(input.workspaceDir, input.languageReport, summary));
 
     return {
@@ -310,6 +334,18 @@ const nuxtAdapter: ProjectGeneratorAdapter = {
     files.push(writeOut(input.workspaceDir, 'nuxt.config.ts', 'export default defineNuxtConfig({ compatibilityDate: "2025-01-01" });\n'));
     files.push(writeOut(input.workspaceDir, 'app.vue', `<template><NuxtPage /></template>\n`));
     files.push(writeOut(input.workspaceDir, 'pages/index.vue', `<template><main><h1>${summary.h1.replace(/</g, '&lt;')}</h1></main></template>\n`));
+    for (const extraPage of input.pages.slice(1)) {
+      const slug = urlToRouteSlug(extraPage.url);
+      if (!slug) continue;
+      const pSum = extractPageSummary(extraPage);
+      files.push(
+        writeOut(
+          input.workspaceDir,
+          `pages/${slug}.vue`,
+          `<template><main><h1>${pSum.h1.replace(/</g, '&lt;')}</h1><p>${pSum.bodySnippet.replace(/</g, '&lt;')}</p></main></template>\n`
+        )
+      );
+    }
     files.push(...buildLocalesFiles(input.workspaceDir, input.languageReport, summary));
 
     return {
