@@ -201,7 +201,14 @@ function pinnedRequest(
           'User-Agent': 'WebRebuilderBot/0.1 (+https://rebuildweb.github.io/)',
           Host: target.host
         },
-        lookup: (_hostname, _opts, cb) => {
+        lookup: (_hostname, opts, cb) => {
+          if (opts && typeof opts === 'object' && opts.all) {
+            (cb as unknown as (err: null, addresses: Array<{ address: string; family: number }>) => void)(
+              null,
+              [{ address: pinnedIp, family: pinnedFamily }]
+            );
+            return;
+          }
           cb(null, pinnedIp, pinnedFamily);
         }
       },
