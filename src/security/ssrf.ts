@@ -18,6 +18,7 @@ export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string;
 
 export interface SsrfOptions {
   allowPrivateNetworkForTest?: boolean;
+  allowUnverifiedReconstructionForTest?: boolean;
   allowedDomains?: string[];
   maxRedirects?: number;
   timeoutMs?: number;

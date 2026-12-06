@@ -43,7 +43,7 @@ export function evaluateCaptureQuality(params: {
 
   const apiScore =
     apiMapReport.endpoints.length === 0
-      ? 100
+      ? 0
       : Math.round(
           (apiMapReport.endpoints.filter((e) => e.classification !== 'UNAVAILABLE').length /
             apiMapReport.endpoints.length) *
@@ -54,7 +54,7 @@ export function evaluateCaptureQuality(params: {
   const reconScore =
     !reconstruction || reconstruction.generatedFiles.length === 0
       ? 0
-      : Math.min(75, 40 + Math.min(35, reconstruction.generatedFiles.length * 5));
+      : Math.min(75, Math.round((manifest.pages.length > 0 ? 50 : 25) + (reconstruction.preservedLocales.length > 0 ? 25 : 0)));
 
   const categories: QualityCategoryScore[] =
     mode === 'analyze-only'

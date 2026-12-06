@@ -12,7 +12,12 @@ import { measureDomFidelity, type FidelityReport } from '../quality/replay-and-f
 import { ProjectBuilderRegistry } from '../reconstruction/project-builder.js';
 import { auditWorkspaceForExport } from '../security/archive-guard.js';
 import { OwnershipAndAbuseGuard } from '../security/ownership.js';
-import { resolveSafeWorkspacePath, validateUrlSecurity, type SsrfOptions } from '../security/ssrf.js';
+import {
+  resolveSafeWorkspacePath,
+  SecurityError,
+  validateUrlSecurity,
+  type SsrfOptions
+} from '../security/ssrf.js';
 import type { ApiMapReport } from '../types/api.js';
 import type { CaptureManifest, CaptureOptions, CaptureStatus, ScreenshotRecord } from '../types/capture.js';
 import type { LanguageReport } from '../types/language.js';
@@ -28,6 +33,7 @@ import {
 
 export interface CaptureJobState {
   id: string;
+  ownerId: string;
   options: CaptureOptions;
   status: CaptureStatus;
   tags: string[];
@@ -77,16 +83,18 @@ export class CaptureOrchestrator {
     return [...this.jobs.values()];
   }
 
-  deleteJob(id: string): boolean {
+  deleteJob(id: string, requesterId?: string): boolean {
     const job = this.jobs.get(id);
     if (!job) return false;
+    if (requesterId && job.ownerId !== requesterId) return false;
     fs.rmSync(job.workspaceDir, { recursive: true, force: true });
     return this.jobs.delete(id);
   }
 
-  cancelJob(id: string): boolean {
+  cancelJob(id: string, requesterId?: string): boolean {
     const job = this.jobs.get(id);
     if (!job) return false;
+    if (requesterId && job.ownerId !== requesterId) return false;
     if (job.status === 'completed' || job.status === 'failed') return false;
     job.status = 'cancelled';
     job.updatedAt = new Date().toISOString();
@@ -111,13 +119,30 @@ export class CaptureOrchestrator {
     this.ownershipGuard.checkSensitivePageAbuse(validatedUrl.toString(), requesterId);
 
     const isVerified = this.ownershipGuard.isDomainVerified(validatedUrl.hostname, requesterId);
+    const allowUnverifiedRecon = Boolean(this.ssrfOptions.allowUnverifiedReconstructionForTest);
+
+    if (
+      !isVerified &&
+      !allowUnverifiedRecon &&
+      (options.mode === 'editable-reconstruction' || options.reconstruct === true)
+    ) {
+      this.ownershipGuard.appendAudit({
+        requesterId,
+        domain: validatedUrl.hostname,
+        action: 'capture_start:editable-reconstruction',
+        status: 'blocked',
+        reason: 'Domain ownership verification required for editable-reconstruction'
+      });
+      throw new SecurityError(
+        `Domain "${validatedUrl.hostname}" must be verified before running editable-reconstruction.`
+      );
+    }
+
     const resolvedMode =
       options.mode ??
-      (options.reconstruct === true
+      (isVerified || (allowUnverifiedRecon && options.reconstruct === true)
         ? 'editable-reconstruction'
-        : isVerified
-          ? 'editable-reconstruction'
-          : 'analyze-only');
+        : 'analyze-only');
 
     const normalizedOptions: CaptureOptions = { ...options, mode: resolvedMode };
 
@@ -134,6 +159,7 @@ export class CaptureOrchestrator {
 
     const job: CaptureJobState = {
       id,
+      ownerId: requesterId,
       options: normalizedOptions,
       status: 'queued',
       tags: [],
@@ -281,13 +307,60 @@ export class CaptureOrchestrator {
       }
 
       job.status = 'validating';
-      const fidelity = measureDomFidelity({
-        fidelityLevel: job.options.fidelityLevel ?? 'structural',
-        originalHtml: pagesList[0]?.html ?? '',
-        targetHtml: pagesList[0]?.html ?? '',
-        assetsCaptured: crawl.manifest.assets.length,
-        assetsMissing: crawl.manifest.missingResources.length
-      });
+      const storageBytes =
+        crawl.manifest.assets.reduce((sum, a) => sum + a.sizeBytes, 0) +
+        crawl.manifest.pages.reduce((sum, p) => sum + p.sizeBytes, 0);
+
+      if (
+        job.options.costLimits?.maxStorageBytes !== undefined &&
+        storageBytes > job.options.costLimits.maxStorageBytes
+      ) {
+        throw new SecurityError(
+          `Captured storage (${storageBytes} bytes) exceeded costLimits.maxStorageBytes (${job.options.costLimits.maxStorageBytes}).`
+        );
+      }
+
+      // Compare original HTML against actual offline/reconstructed target (never against itself)
+      let targetHtmlForFidelity: string | null = null;
+      if (mode === 'editable-reconstruction') {
+        const reconHtmlPath = resolveSafeWorkspacePath(job.workspaceDir, 'reconstructed/index.html');
+        if (fs.existsSync(reconHtmlPath)) {
+          targetHtmlForFidelity = fs.readFileSync(reconHtmlPath, 'utf8');
+        }
+      } else if (mode === 'faithful-offline') {
+        const offlineHtmlPath = resolveSafeWorkspacePath(job.workspaceDir, 'offline/pages/index.html');
+        if (fs.existsSync(offlineHtmlPath)) {
+          targetHtmlForFidelity = fs.readFileSync(offlineHtmlPath, 'utf8');
+        }
+      }
+
+      const fidelity =
+        targetHtmlForFidelity !== null
+          ? measureDomFidelity({
+              fidelityLevel: job.options.fidelityLevel ?? 'structural',
+              originalHtml: pagesList[0]?.html ?? '',
+              targetHtml: targetHtmlForFidelity,
+              assetsCaptured: crawl.manifest.assets.length,
+              assetsMissing: crawl.manifest.missingResources.length
+            })
+          : {
+              fidelityLevelRequested: job.options.fidelityLevel ?? 'structural',
+              structuralSimilarity: 0,
+              domTextSimilarity: 0,
+              assetPresenceRatio:
+                crawl.manifest.assets.length + crawl.manifest.missingResources.length === 0
+                  ? 100
+                  : Math.round(
+                      (crawl.manifest.assets.length /
+                        (crawl.manifest.assets.length + crawl.manifest.missingResources.length)) *
+                        100
+                    ),
+              notMeasured: [
+                'dom_and_structural_similarity: not applicable in analyze-only/archive mode',
+                'pixel_diff: planned'
+              ],
+              notes: [`Mode "${mode}" does not generate a reconstructed or offline HTML copy.`]
+            };
       job.fidelityReport = fidelity;
 
       const quality = evaluateCaptureQuality({
@@ -297,8 +370,12 @@ export class CaptureOrchestrator {
         technologyReport: techReport,
         languageReport: langReport,
         apiMapReport: apiIntel.report,
-        textSimilarity: fidelity.domTextSimilarity,
-        structuralSimilarity: fidelity.structuralSimilarity,
+        ...(targetHtmlForFidelity !== null
+          ? {
+              textSimilarity: fidelity.domTextSimilarity,
+              structuralSimilarity: fidelity.structuralSimilarity
+            }
+          : {}),
         ...(job.reconstruction ? { reconstruction: job.reconstruction } : {})
       });
       job.qualityReport = quality;

@@ -63,7 +63,10 @@ describe('Abuse Resistance, Content-Signal, Modes & Cost Model', () => {
     expect(rules.contentSignals.aiInput).toBe(false);
     expect(isAiAndReconstructionAllowedBySignals(rules).allowed).toBe(false);
 
-    const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+    const orchestrator = new CaptureOrchestrator(tempRoot, {
+      allowPrivateNetworkForTest: true,
+      allowUnverifiedReconstructionForTest: true
+    });
     const job = await orchestrator.createAndRunCapture({
       url: baseUrl,
       mode: 'editable-reconstruction',
@@ -113,7 +116,10 @@ describe('Abuse Resistance, Content-Signal, Modes & Cost Model', () => {
       await replay.close();
     }
 
-    const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+    const orchestrator = new CaptureOrchestrator(tempRoot, {
+      allowPrivateNetworkForTest: true,
+      allowUnverifiedReconstructionForTest: true
+    });
     const app = createApp({ orchestrator });
     const createRes = await app.request('/v1/captures', {
       method: 'POST',
@@ -149,7 +155,10 @@ describe('Abuse Resistance, Content-Signal, Modes & Cost Model', () => {
     const url = typeof addr === 'object' && addr ? `http://127.0.0.1:${addr.port}` : '';
 
     try {
-      const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+      const orchestrator = new CaptureOrchestrator(tempRoot, {
+      allowPrivateNetworkForTest: true,
+      allowUnverifiedReconstructionForTest: true
+    });
       const job = await orchestrator.createAndRunCapture({
         url,
         mode: 'editable-reconstruction',
@@ -173,5 +182,43 @@ describe('Abuse Resistance, Content-Signal, Modes & Cost Model', () => {
     await expect(
       orchestrator.createAndRunCapture({ url: baseUrl, maxPages: 1 }, 'user_quota')
     ).rejects.toThrow(SecurityError);
+  });
+
+  it('blocks originUrl domain mismatch, enforces tenant isolation, and rejects unverified reconstruction', async () => {
+    const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+    const app = createApp({ orchestrator });
+
+    // 1. originUrl mismatch bypass attempt must fail
+    orchestrator.ownershipGuard.issueToken('victim.example', 'ip_1.1.1.1');
+    await expect(
+      orchestrator.ownershipGuard.verifyDomainOwnership({
+        domain: 'victim.example',
+        requesterId: 'ip_1.1.1.1',
+        originUrl: baseUrl,
+        ssrfOptions: { allowPrivateNetworkForTest: true }
+      })
+    ).rejects.toThrow(SecurityError);
+
+    // 2. Unverified domain cannot run editable-reconstruction via API
+    const blockedRecon = await app.request('/v1/captures', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '1.1.1.1' },
+      body: JSON.stringify({ url: baseUrl, mode: 'editable-reconstruction', maxPages: 1 })
+    });
+    expect(blockedRecon.status).toBe(400);
+
+    // 3. Tenant isolation: job created by 1.1.1.1 cannot be read by 2.2.2.2
+    const okCreate = await app.request('/v1/captures', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '1.1.1.1' },
+      body: JSON.stringify({ url: baseUrl, maxPages: 1 })
+    });
+    expect(okCreate.status).toBe(201);
+    const created = (await okCreate.json()) as { id: string };
+
+    const otherTenantRead = await app.request(`/v1/captures/${created.id}`, {
+      headers: { 'x-forwarded-for': '2.2.2.2' }
+    });
+    expect(otherTenantRead.status).toBe(403);
   });
 });

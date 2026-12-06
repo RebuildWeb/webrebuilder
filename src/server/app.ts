@@ -1,7 +1,8 @@
+import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { CaptureOrchestrator } from '../capture/orchestrator.js';
+import { CaptureOrchestrator, type CaptureJobState } from '../capture/orchestrator.js';
 import { SecurityError } from '../security/ssrf.js';
 
 const createCaptureSchema = z.object({
@@ -82,6 +83,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <form id="capture-form">
         <div class="row">
           <input id="url-input" type="url" required placeholder="https://example.com" />
+          <select id="capture-mode" title="Capture Mode">
+            <option value="analyze-only" selected>analyze-only (default)</option>
+            <option value="archive">archive</option>
+            <option value="faithful-offline">faithful-offline</option>
+            <option value="editable-reconstruction">editable-reconstruction (verified domain)</option>
+          </select>
           <input id="max-pages" type="number" value="10" min="1" max="100" style="width:110px" title="Max Pages" />
           <input id="max-depth" type="number" value="1" min="0" max="5" style="width:110px" title="Max Depth" />
           <button id="submit-btn" type="submit">Start Capture</button>
@@ -125,13 +132,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const url = document.getElementById('url-input').value;
+      const mode = document.getElementById('capture-mode').value;
       const maxPages = Number(document.getElementById('max-pages').value);
       const maxDepth = Number(document.getElementById('max-depth').value);
-      statusLine.textContent = 'Running capture, detection, and reconstruction...';
+      statusLine.textContent = 'Running capture (' + mode + ')...';
       const res = await fetch('/v1/captures', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url, maxPages, maxDepth, reconstruct: true })
+        body: JSON.stringify({ url, mode, maxPages, maxDepth })
       });
       const data = await res.json();
       if (!res.ok) {
@@ -157,10 +165,34 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 </body>
 </html>`;
 
+function deriveRequesterId(c: Context): string {
+  const headerKey = c.req.header('x-api-key');
+  const auth = c.req.header('authorization');
+  const bearer = auth?.startsWith('Bearer ') ? auth.slice(7) : undefined;
+  const token = headerKey || bearer;
+  if (token) {
+    return `key_${crypto.createHash('sha256').update(token).digest('hex').slice(0, 16)}`;
+  }
+  const ip = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || 'local';
+  return `ip_${ip}`;
+}
+
 export function createApp(config: ServerConfig): Hono {
   const app = new Hono();
   const rateBuckets = new Map<string, { count: number; resetAt: number }>();
   const rpm = config.rateLimitRpm ?? 60;
+
+  const getOwnedJob = (c: Context): { job?: CaptureJobState; errorResponse?: Response } => {
+    const job = config.orchestrator.getJob(c.req.param('id') ?? '');
+    if (!job) {
+      return { errorResponse: c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404) };
+    }
+    const requesterId = deriveRequesterId(c);
+    if (job.ownerId !== requesterId) {
+      return { errorResponse: c.json({ error: { code: 'FORBIDDEN', message: 'Access denied to this capture' } }, 403) };
+    }
+    return { job };
+  };
 
   app.get('/', (c) => c.html(DASHBOARD_HTML));
   app.get('/health', (c) => c.json({ ok: true, service: 'webrebuilder', version: '0.1.0' }));
@@ -208,6 +240,7 @@ export function createApp(config: ServerConfig): Hono {
     }
 
     try {
+      const requesterId = deriveRequesterId(c);
       const captureOpts = {
         url: parsed.data.url,
         ...(parsed.data.mode !== undefined ? { mode: parsed.data.mode } : {}),
@@ -218,6 +251,21 @@ export function createApp(config: ServerConfig): Hono {
         ...(parsed.data.targetStackOverride !== undefined ? { targetStackOverride: parsed.data.targetStackOverride } : {}),
         ...(parsed.data.fidelityLevel !== undefined ? { fidelityLevel: parsed.data.fidelityLevel } : {}),
         ...(parsed.data.aiConsent !== undefined ? { aiConsent: parsed.data.aiConsent } : {}),
+        ...(parsed.data.costLimits !== undefined
+          ? {
+              costLimits: {
+                ...(parsed.data.costLimits.maxBrowserMinutes !== undefined
+                  ? { maxBrowserMinutes: parsed.data.costLimits.maxBrowserMinutes }
+                  : {}),
+                ...(parsed.data.costLimits.maxStorageBytes !== undefined
+                  ? { maxStorageBytes: parsed.data.costLimits.maxStorageBytes }
+                  : {}),
+                ...(parsed.data.costLimits.maxLlmTokens !== undefined
+                  ? { maxLlmTokens: parsed.data.costLimits.maxLlmTokens }
+                  : {})
+              }
+            }
+          : {}),
         ...(parsed.data.scope !== undefined
           ? {
               scope: {
@@ -229,7 +277,7 @@ export function createApp(config: ServerConfig): Hono {
       };
 
       if (parsed.data.async) {
-        const job = await config.orchestrator.createCaptureJobQueued(captureOpts);
+        const job = await config.orchestrator.createCaptureJobQueued(captureOpts, requesterId);
         return c.json(
           {
             id: job.id,
@@ -243,7 +291,7 @@ export function createApp(config: ServerConfig): Hono {
         );
       }
 
-      const job = await config.orchestrator.createAndRunCapture(captureOpts);
+      const job = await config.orchestrator.createAndRunCapture(captureOpts, requesterId);
       return c.json(
         {
           id: job.id,
@@ -268,11 +316,13 @@ export function createApp(config: ServerConfig): Hono {
   });
 
   app.get('/v1/captures', (c) => {
+    const requesterId = deriveRequesterId(c);
     const q = c.req.query('q')?.toLowerCase();
     const tag = c.req.query('tag')?.toLowerCase();
     const list = config.orchestrator
       .listJobs()
       .filter((j) => {
+        if (j.ownerId !== requesterId) return false;
         if (q && !j.options.url.toLowerCase().includes(q) && !j.id.toLowerCase().includes(q)) return false;
         if (tag && !j.tags.some((t) => t.toLowerCase() === tag)) return false;
         return true;
@@ -289,8 +339,8 @@ export function createApp(config: ServerConfig): Hono {
   });
 
   app.patch('/v1/captures/:id/tags', async (c) => {
-    const job = config.orchestrator.getJob(c.req.param('id'));
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
     const body = (await c.req.json().catch(() => null)) as { tags?: unknown } | null;
     if (!body || !Array.isArray(body.tags) || !body.tags.every((t) => typeof t === 'string')) {
       return c.json({ error: { code: 'VALIDATION_ERROR', message: 'tags must be an array of strings' } }, 400);
@@ -300,11 +350,12 @@ export function createApp(config: ServerConfig): Hono {
   });
 
   app.get('/v1/captures/:id', (c) => {
-    const job = config.orchestrator.getJob(c.req.param('id'));
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
     return c.json({
       id: job.id,
       url: job.options.url,
+      mode: job.options.mode ?? 'analyze-only',
       status: job.status,
       progress: job.progress,
       primaryStack: job.technologyReport?.primaryStack ?? null,
@@ -315,14 +366,14 @@ export function createApp(config: ServerConfig): Hono {
   });
 
   app.get('/v1/captures/:id/pages', (c) => {
-    const job = config.orchestrator.getJob(c.req.param('id'));
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
     return c.json({ pages: job.manifest?.pages ?? [] });
   });
 
   app.get('/v1/captures/:id/assets', (c) => {
-    const job = config.orchestrator.getJob(c.req.param('id'));
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
     return c.json({
       assets: job.manifest?.assets ?? [],
       missingResources: job.manifest?.missingResources ?? []
@@ -330,32 +381,32 @@ export function createApp(config: ServerConfig): Hono {
   });
 
   app.get('/v1/captures/:id/technologies', (c) => {
-    const job = config.orchestrator.getJob(c.req.param('id'));
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
     return c.json(job.technologyReport ?? { detections: [] });
   });
 
   app.get('/v1/captures/:id/languages', (c) => {
-    const job = config.orchestrator.getJob(c.req.param('id'));
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
     return c.json(job.languageReport ?? { pages: [] });
   });
 
   app.get('/v1/captures/:id/api-map', (c) => {
-    const job = config.orchestrator.getJob(c.req.param('id'));
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
     return c.json(job.apiMapReport ?? { endpoints: [] });
   });
 
   app.get('/v1/captures/:id/design-system', (c) => {
-    const job = config.orchestrator.getJob(c.req.param('id'));
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
     return c.json(job.designSystem ?? {});
   });
 
   app.get('/v1/captures/:id/report', (c) => {
-    const job = config.orchestrator.getJob(c.req.param('id'));
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
     return c.json({
       quality: job.qualityReport ?? null,
       fidelity: job.fidelityReport ?? null
@@ -363,35 +414,35 @@ export function createApp(config: ServerConfig): Hono {
   });
 
   app.get('/v1/captures/:id/har', (c) => {
-    const job = config.orchestrator.getJob(c.req.param('id'));
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
     return c.json(job.harLog ?? { log: { version: '1.2', entries: [] } });
   });
 
   app.get('/v1/captures/:id/export', (c) => {
-    const id = c.req.param('id');
-    const job = config.orchestrator.getJob(id);
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
-    const nodeStream = config.orchestrator.createExportZipStream(id);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
+    const nodeStream = config.orchestrator.createExportZipStream(job.id);
     const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
     return new Response(webStream, {
       headers: {
         'Content-Type': 'application/zip',
-        'Content-Disposition': `attachment; filename="${id}.zip"`
+        'Content-Disposition': `attachment; filename="${job.id}.zip"`
       }
     });
   });
 
   app.post('/v1/captures/:id/cancel', (c) => {
-    const ok = config.orchestrator.cancelJob(c.req.param('id'));
-    if (!ok) return c.json({ error: { code: 'CANNOT_CANCEL', message: 'Capture not found or already finished' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
+    const ok = config.orchestrator.cancelJob(job.id, job.ownerId);
+    if (!ok) return c.json({ error: { code: 'CANNOT_CANCEL', message: 'Capture already finished' } }, 400);
     return c.json({ cancelled: true });
   });
 
   app.get('/v1/captures/:id/events', (c) => {
-    const id = c.req.param('id');
-    const job = config.orchestrator.getJob(id);
-    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
     const payload = `event: progress\ndata: ${JSON.stringify({ id: job.id, status: job.status, progress: job.progress })}\n\n`;
     return new Response(payload, {
       headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' }
@@ -404,10 +455,8 @@ export function createApp(config: ServerConfig): Hono {
     if (!parsed.success) {
       return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Valid domain is required' } }, 400);
     }
-    const token = config.orchestrator.ownershipGuard.issueToken(
-      parsed.data.domain,
-      parsed.data.requesterId ?? 'anonymous'
-    );
+    const requesterId = deriveRequesterId(c);
+    const token = config.orchestrator.ownershipGuard.issueToken(parsed.data.domain, requesterId);
     return c.json(token, 201);
   });
 
@@ -417,10 +466,11 @@ export function createApp(config: ServerConfig): Hono {
     if (!parsed.success) {
       return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Valid domain is required' } }, 400);
     }
+    const requesterId = deriveRequesterId(c);
     try {
       const verified = await config.orchestrator.ownershipGuard.verifyDomainOwnership({
         domain: parsed.data.domain,
-        requesterId: parsed.data.requesterId ?? 'anonymous',
+        requesterId,
         ...(parsed.data.originUrl ? { originUrl: parsed.data.originUrl } : {})
       });
       return c.json(verified);
@@ -433,7 +483,9 @@ export function createApp(config: ServerConfig): Hono {
   });
 
   app.delete('/v1/captures/:id', (c) => {
-    const deleted = config.orchestrator.deleteJob(c.req.param('id'));
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
+    const deleted = config.orchestrator.deleteJob(job.id, job.ownerId);
     if (!deleted) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
     return c.json({ deleted: true });
   });

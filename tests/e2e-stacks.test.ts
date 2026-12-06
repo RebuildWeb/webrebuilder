@@ -66,7 +66,10 @@ describe('End-to-End Multi-Stack Capture & Reconstruction', () => {
   });
 
   it('captures and reconstructs Vanilla, React+Vite, Vue+Vite, Nuxt, and WordPress in their native stacks', async () => {
-    const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+    const orchestrator = new CaptureOrchestrator(tempRoot, {
+      allowPrivateNetworkForTest: true,
+      allowUnverifiedReconstructionForTest: true
+    });
     const cases: Array<{ path: string; expectedAdapter: string; expectedFile: string }> = [
       { path: '/vanilla', expectedAdapter: 'vanilla', expectedFile: 'reconstructed/index.html' },
       { path: '/react-vite', expectedAdapter: 'react-vite', expectedFile: 'reconstructed/src/App.tsx' },

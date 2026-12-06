@@ -155,6 +155,12 @@ export class OwnershipAndAbuseGuard {
     }
 
     const baseOrigin = params.originUrl ?? `https://${cleanDomain}`;
+    const parsedOrigin = new URL(baseOrigin);
+    if (parsedOrigin.hostname.toLowerCase().replace(/\.+$/, '') !== cleanDomain) {
+      throw new SecurityError(
+        `Verification originUrl hostname "${parsedOrigin.hostname}" must match target domain "${cleanDomain}".`
+      );
+    }
 
     // 2. Check /.well-known/rebuildweb-verify.txt
     try {

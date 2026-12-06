@@ -50,7 +50,10 @@ describe('Streaming ZIP, Async Jobs, Dependency Graph & Multi-Page Reconstructio
   });
 
   it('captures srcset + CSS url()/@import into dependency-graph.json and reconstructs multiple pages', async () => {
-    const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+    const orchestrator = new CaptureOrchestrator(tempRoot, {
+      allowPrivateNetworkForTest: true,
+      allowUnverifiedReconstructionForTest: true
+    });
     const app = createApp({ orchestrator });
 
     const res = await app.request('/v1/captures', {
@@ -79,7 +82,10 @@ describe('Streaming ZIP, Async Jobs, Dependency Graph & Multi-Page Reconstructio
   });
 
   it('supports 202 Accepted async jobs, SSE events, and domain verification endpoints', async () => {
-    const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+    const orchestrator = new CaptureOrchestrator(tempRoot, {
+      allowPrivateNetworkForTest: true,
+      allowUnverifiedReconstructionForTest: true
+    });
     const app = createApp({ orchestrator });
 
     const verRes = await app.request('/v1/domains/verification', {

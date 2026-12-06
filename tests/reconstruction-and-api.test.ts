@@ -56,7 +56,10 @@ describe('Same-Stack Reconstruction & End-to-End API', () => {
   });
 
   it('captures, detects Next.js, generates OpenAPI + mock backend, reconstructs Next.js, and exports ZIP', async () => {
-    const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+    const orchestrator = new CaptureOrchestrator(tempRoot, {
+      allowPrivateNetworkForTest: true,
+      allowUnverifiedReconstructionForTest: true
+    });
     const app = createApp({ orchestrator, apiKey: 'test-key' });
 
     // Unauthorized check
