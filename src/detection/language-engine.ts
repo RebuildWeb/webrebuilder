@@ -30,8 +30,8 @@ const STOPWORDS: Record<string, string[]> = {
   tr: ['ve', 'bir', 'bu', 'için', 'ile', 'olan', 'olarak', 'daha', 'gibi', 'çok', 'ama', 'nasıl'],
   de: ['der', 'die', 'das', 'und', 'ist', 'für', 'mit', 'nicht', 'ein', 'eine', 'auf', 'sind'],
   fr: ['les', 'des', 'est', 'pour', 'une', 'dans', 'que', 'qui', 'avec', 'sur', 'pas', 'nous'],
-  es: ['los', 'las', 'una', 'para', 'con', 'que', 'por', 'como', 'más', 'pero', 'esta', 'son'],
-  pt: ['que', 'para', 'com', 'uma', 'não', 'por', 'mais', 'como', 'dos', 'das', 'são', 'está']
+  es: ['los', 'las', 'una', 'para', 'con', 'que', 'por', 'como', 'más', 'pero', 'esta', 'son', 'del'],
+  pt: ['que', 'para', 'com', 'uma', 'não', 'por', 'mais', 'como', 'dos', 'das', 'são', 'está', 'em', 'do', 'da', 'os', 'as']
 };
 
 export function normalizeLangCode(raw: string): { code: string; locale: string } {
@@ -83,8 +83,8 @@ export class HeuristicLanguageDetector implements LanguageDetector {
       if (lang === 'tr' && /[ğüşöçıİĞÜŞÖÇ]/.test(trimmed)) hits += 3;
       if (lang === 'de' && /[äöüßÄÖÜ]/.test(trimmed)) hits += 2;
       if (lang === 'fr' && /[éèêëàâçîïôûù]/i.test(trimmed)) hits += 2;
-      if (lang === 'es' && /[ñáéíóú¿¡]/i.test(trimmed)) hits += 2;
-      if (lang === 'pt' && /[ãõçáéíóú]/i.test(trimmed)) hits += 2;
+      if (lang === 'es' && /[ñ¿¡]/.test(trimmed)) hits += 3;
+      if (lang === 'pt' && /[ãõÃÕ]/.test(trimmed)) hits += 4;
 
       if (hits > bestScore) {
         bestScore = hits;

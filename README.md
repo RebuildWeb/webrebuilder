@@ -30,14 +30,14 @@ Unlike basic HTML downloaders, WebRebuilder:
 | Capability | Status | Notes |
 | --- | --- | --- |
 | Static Crawler & Asset Capture | **Available** | Cheerio parser, sitemap discovery, SHA-256 manifest, offline path rewriting |
-| OWASP SSRF & Zip Slip Guards | **Available** | Private IP/DNS blocking, redirect validation, safe workspace paths |
-| Evidence-Based Technology Detection | **Available** | Local fingerprint engine with calibrated confidence and evidence |
-| Multilingual & RTL Detection | **Available** | Page-level detection across EN, TR, DE, FR, ES, AR, JA, ZH, RU, PT |
-| API Map & OpenAPI 3.0.3 Synthesis | **Available** | Secret redaction, OpenAPI YAML, fixtures, local Hono mock server |
-| Native-Stack Project Reconstruction | **Available** | `nextjs`, `react-vite`, `vue-vite`, `nuxt`, `wordpress`, `vanilla` |
+| OWASP SSRF & Zip Slip Guards | **Available** | Private IP/DNS blocking, redirect validation, domain allowlist, safe workspace paths |
+| Evidence-Based Technology Detection | **Experimental** | Original local rule engine with observable evidence; not yet benchmarked at scale |
+| Multilingual & RTL Detection | **Experimental** | Page-level detection across EN, TR, DE, FR, ES, AR, JA, ZH, RU, PT |
+| API Map & OpenAPI 3.0.3 Synthesis | **Experimental** | Form/script/network extraction, secret redaction, OpenAPI YAML, local Hono mock server |
+| Native-Stack Project Reconstruction | **Experimental** | Starter scaffolds for `nextjs`, `react-vite`, `vue-vite`, `nuxt`, `wordpress`, `vanilla` |
 | Streaming ZIP Export & REST API | **Available** | Hono REST server, Zod validation, API key auth, rate limiting, Dashboard UI |
 | Playwright Browser Engine | **Experimental** | Dynamic DOM, network capture, and multi-viewport screenshots when Chromium is installed |
-| Multi-Tenant SaaS & Queues | **Planned** | Distributed worker queues and organization workspaces |
+| Multi-Tenant SaaS & Visual Diff | **Planned** | Distributed worker queues, organization workspaces, and pixel-diff verification |
 
 ---
 

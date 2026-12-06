@@ -11,6 +11,7 @@ export class SecurityError extends Error {
 
 export interface SsrfOptions {
   allowPrivateNetworkForTest?: boolean;
+  allowedDomains?: string[];
   maxRedirects?: number;
   timeoutMs?: number;
   maxBytes?: number;
@@ -104,6 +105,15 @@ export async function validateUrlSecurity(rawUrl: string, options: SsrfOptions =
   const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!hostname) {
     throw new SecurityError('URL must contain a valid hostname.');
+  }
+
+  if (options.allowedDomains && options.allowedDomains.length > 0) {
+    const allowed = options.allowedDomains.some(
+      (d) => hostname === d.toLowerCase() || hostname.endsWith(`.${d.toLowerCase()}`)
+    );
+    if (!allowed) {
+      throw new SecurityError(`Hostname "${hostname}" is not in WEBREBUILDER_ALLOWED_DOMAINS.`);
+    }
   }
 
   if (options.allowPrivateNetworkForTest) {

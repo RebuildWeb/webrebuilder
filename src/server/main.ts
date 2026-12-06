@@ -9,7 +9,13 @@ const workspacesDir = path.resolve(process.env.WEBREBUILDER_WORKSPACES_DIR ?? '.
 const apiKey = process.env.WEBREBUILDER_API_KEY || undefined;
 const rateLimitRpm = Number(process.env.WEBREBUILDER_RATE_LIMIT_RPM ?? '60');
 
+const allowedDomains = (process.env.WEBREBUILDER_ALLOWED_DOMAINS ?? '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 const orchestrator = new CaptureOrchestrator(workspacesDir, {
+  ...(allowedDomains.length > 0 ? { allowedDomains } : {}),
   maxRedirects: Number(process.env.WEBREBUILDER_MAX_REDIRECTS ?? '5'),
   timeoutMs: Number(process.env.WEBREBUILDER_REQUEST_TIMEOUT_MS ?? '15000'),
   maxBytes: Number(process.env.WEBREBUILDER_MAX_RESPONSE_BYTES ?? String(10 * 1024 * 1024))
