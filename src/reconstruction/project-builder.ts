@@ -30,6 +30,29 @@ function writeOut(workspaceDir: string, relPath: string, content: string): strin
   return path.posix.join('reconstructed', relPath);
 }
 
+function urlToRouteSlug(urlStr: string): string {
+  try {
+    const pathname = new URL(urlStr).pathname.replace(/^\/+|\/+$/g, '');
+    if (!pathname) return '';
+    return pathname
+      .split('/')
+      .map((s) => s.replace(/[^a-zA-Z0-9_-]/g, '-'))
+      .filter(Boolean)
+      .join('/');
+  } catch {
+    return '';
+  }
+}
+
+function extractPageSummary(page: { url: string; html: string }) {
+  const $ = cheerio.load(page.html);
+  const title = $('title').first().text().trim() || 'Reconstructed Page';
+  const h1 = $('h1').first().text().trim() || title;
+  $('script, style').remove();
+  const bodySnippet = $('main, body').first().text().replace(/\s+/g, ' ').trim().slice(0, 400);
+  return { title, h1, bodySnippet };
+}
+
 function extractMainSummary(pages: Array<{ url: string; html: string }>) {
   const home = pages[0];
   if (!home) {
@@ -117,6 +140,18 @@ const nextjsAdapter: ProjectGeneratorAdapter = {
         `export default function HomePage() {\n  return (\n    <main>\n      <h1>${summary.h1.replace(/</g, '&lt;')}</h1>\n      <p>Reconstructed Next.js starter preserving detected stack and ${input.languageReport.supportedLanguages.length} locale(s).</p>\n    </main>\n  );\n}\n`
       )
     );
+    for (const extraPage of input.pages.slice(1)) {
+      const slug = urlToRouteSlug(extraPage.url);
+      if (!slug) continue;
+      const pSum = extractPageSummary(extraPage);
+      files.push(
+        writeOut(
+          input.workspaceDir,
+          `src/app/${slug}/page.tsx`,
+          `export default function Page() {\n  return (\n    <main>\n      <h1>${pSum.h1.replace(/</g, '&lt;')}</h1>\n      <p>${pSum.bodySnippet.replace(/</g, '&lt;')}</p>\n    </main>\n  );\n}\n`
+        )
+      );
+    }
     files.push(...buildLocalesFiles(input.workspaceDir, input.languageReport, summary));
 
     return {
@@ -348,6 +383,18 @@ const vanillaAdapter: ProjectGeneratorAdapter = {
         `:root {\n  --primary: ${input.designSystem.colors.primary[0] ?? '#0ea5e9'};\n}\nbody { font-family: ${input.designSystem.typography.fontFamilies[0] ?? 'system-ui, sans-serif'}; margin: 0; padding: 2rem; }\n`
       )
     );
+    for (const extraPage of input.pages.slice(1)) {
+      const slug = urlToRouteSlug(extraPage.url);
+      if (!slug) continue;
+      const pSum = extractPageSummary(extraPage);
+      files.push(
+        writeOut(
+          input.workspaceDir,
+          `pages/${slug}/index.html`,
+          `<!DOCTYPE html>\n<html lang="${primaryLang}">\n<head><meta charset="utf-8"><title>${pSum.title}</title></head>\n<body><main><h1>${pSum.h1.replace(/</g, '&lt;')}</h1><p>${pSum.bodySnippet.replace(/</g, '&lt;')}</p></main></body>\n</html>\n`
+        )
+      );
+    }
     files.push(writeOut(input.workspaceDir, 'scripts/main.js', `// Reconstructed client entry point\nconsole.log('Reconstructed project loaded');\n`));
     files.push(...buildLocalesFiles(input.workspaceDir, input.languageReport, summary));
 

@@ -12,6 +12,7 @@ import type {
 import {
   detectAntiBotChallenge,
   isPathAllowedByRobots,
+  parseRetryAfterMs,
   parseRobotsTxt,
   type RobotsRules
 } from './robots.js';
@@ -144,6 +145,7 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
   const pageContents = new Map<string, string>();
   const scriptContents = new Map<string, string>();
   const stylesheetContents = new Map<string, string>();
+  const dependencyEdges: Array<{ from: string; to: string; type: string }> = [];
 
   // Fetch and parse robots.txt (RFC 9309)
   let robotsRules: RobotsRules = { disallow: [], allow: [], crawlDelayMs: 0, sitemaps: [] };
@@ -202,10 +204,10 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
 
     try {
       let fetched = await safeFetchWithSsrf(current.url, config.ssrfOptions);
-      // Honor 429 / 503 with bounded exponential backoff
+      // Honor 429 / 503 with bounded exponential backoff (numeric or HTTP-date Retry-After)
       for (let attempt = 0; attempt < 2 && (fetched.response.status === 429 || fetched.response.status === 503); attempt++) {
-        const retryAfter = Number(fetched.response.headers.get('retry-after') ?? '1');
-        const waitMs = Math.min(Math.max(retryAfter * 1000, 300 * (attempt + 1)), 3000);
+        const headerMs = parseRetryAfterMs(fetched.response.headers.get('retry-after'));
+        const waitMs = Math.min(Math.max(headerMs, 300 * (attempt + 1)), 3000);
         await new Promise((r) => setTimeout(r, waitMs));
         fetched = await safeFetchWithSsrf(current.url, config.ssrfOptions);
       }
@@ -290,13 +292,39 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
 
       collectAttr('link[rel="stylesheet"]', 'href');
       collectAttr('link[rel*="icon"]', 'href');
+      collectAttr('link[rel="preload"], link[rel="modulepreload"], link[rel="prefetch"]', 'href');
       collectAttr('script[src]', 'src');
       collectAttr('img[src]', 'src');
       collectAttr('source[src]', 'src');
+      collectAttr('video[src]', 'src');
+      collectAttr('video[poster]', 'poster');
+      collectAttr('audio[src]', 'src');
+      collectAttr('track[src]', 'src');
+      collectAttr('iframe[src]', 'src');
+
+      $('img[srcset], source[srcset]').each((_idx, el) => {
+        const srcset = $(el).attr('srcset');
+        if (!srcset) return;
+        for (const candidate of srcset.split(',')) {
+          const rawUrl = candidate.trim().split(/\s+/)[0];
+          if (!rawUrl || rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) continue;
+          try {
+            const abs = new URL(rawUrl, finalUrl).toString();
+            if (abs.startsWith('http://') || abs.startsWith('https://')) {
+              assetUrls.add(abs);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      });
 
       const offlinePathMap = new Map<string, string>();
+      const assetQueue = [...assetUrls];
 
-      for (const assetUrl of assetUrls) {
+      while (assetQueue.length > 0) {
+        const assetUrl = assetQueue.shift()!;
+        dependencyEdges.push({ from: finalUrl, to: assetUrl, type: 'page_asset' });
         const existing = downloadedAssets.get(assetUrl);
         if (existing) {
           offlinePathMap.set(assetUrl, existing.localPath);
@@ -324,7 +352,26 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
           if (resType === 'javascript') {
             scriptContents.set(assetUrl, assetRes.bodyBuffer.toString('utf8'));
           } else if (resType === 'css') {
-            stylesheetContents.set(assetUrl, assetRes.bodyBuffer.toString('utf8'));
+            const cssText = assetRes.bodyBuffer.toString('utf8');
+            stylesheetContents.set(assetUrl, cssText);
+            // Extract CSS url(...) and @import dependencies
+            const cssRefs = [
+              ...cssText.matchAll(/url\(\s*['"]?([^'")\s]+)['"]?\s*\)/gi),
+              ...cssText.matchAll(/@import\s+['"]([^'"]+)['"]/gi)
+            ];
+            for (const m of cssRefs) {
+              const ref = m[1];
+              if (!ref || ref.startsWith('data:') || ref.startsWith('blob:')) continue;
+              try {
+                const absCssDep = new URL(ref, assetRes.finalUrl).toString();
+                if ((absCssDep.startsWith('http://') || absCssDep.startsWith('https://')) && !downloadedAssets.has(absCssDep)) {
+                  dependencyEdges.push({ from: assetUrl, to: absCssDep, type: 'css_dependency' });
+                  assetQueue.push(absCssDep);
+                }
+              } catch {
+                // ignore
+              }
+            }
           }
 
           const assetRecord: CapturedAsset = {
@@ -437,6 +484,21 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
     'reports/page-inventory.json',
     JSON.stringify(
       pages.map((p) => ({ url: p.canonicalUrl, title: p.title, statusCode: p.statusCode, depth: p.depth })),
+      null,
+      2
+    )
+  );
+  writeWorkspaceFile(
+    config.workspaceDir,
+    'reports/dependency-graph.json',
+    JSON.stringify(
+      {
+        nodes: [
+          ...pages.map((p) => ({ id: p.canonicalUrl, kind: 'page' })),
+          ...[...downloadedAssets.values()].map((a) => ({ id: a.url, kind: a.resourceType }))
+        ],
+        edges: dependencyEdges
+      },
       null,
       2
     )

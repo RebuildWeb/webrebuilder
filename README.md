@@ -29,15 +29,15 @@ Unlike basic HTML downloaders, WebRebuilder:
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| Static Crawler & Asset Capture | **Available** | Cheerio parser, sitemap discovery, SHA-256 manifest, offline path rewriting |
-| OWASP SSRF & Zip Slip Guards | **Available** | Private IP/DNS blocking, redirect validation, domain allowlist, safe workspace paths |
-| Evidence-Based Technology Detection | **Experimental** | Original local rule engine with observable evidence; not yet benchmarked at scale |
-| Multilingual & RTL Detection | **Experimental** | Page-level detection across EN, TR, DE, FR, ES, AR, JA, ZH, RU, PT |
-| API Map & OpenAPI 3.0.3 Synthesis | **Experimental** | Form/script/network extraction, secret redaction, OpenAPI YAML, local Hono mock server |
-| Native-Stack Project Reconstruction | **Experimental** | Starter scaffolds for `nextjs`, `react-vite`, `vue-vite`, `nuxt`, `wordpress`, `vanilla` |
-| Streaming ZIP Export & REST API | **Available** | Hono REST server, Zod validation, API key auth, rate limiting, Dashboard UI |
-| Playwright Browser Engine | **Experimental** | Dynamic DOM, network capture, and multi-viewport screenshots when Chromium is installed |
-| Multi-Tenant SaaS & Visual Diff | **Planned** | Distributed worker queues, organization workspaces, and pixel-diff verification |
+| Static Crawler, Dependency Graph & Asset Capture | **Available** | Cheerio parser, `srcset`/CSS `url()`/`@import`, RFC 9309 `robots.txt`, SHA-256 manifest, `dependency-graph.json` |
+| OWASP SSRF, DNS Pinning & Zip Slip Guards | **Available** | DNS-pinned HTTP requests, alternative IP blocking, archive size/ratio limits, ownership verification, audit log |
+| Streaming ZIP Export & Async REST API | **Available** | True `PassThrough` ZIP streaming, `202 Accepted` async jobs, SSE progress, API key auth, rate limiting |
+| Evidence-Based Technology Detection | **Experimental** | Clean-room local rule engine with observable evidence; not yet benchmarked on a large public corpus |
+| Multilingual & RTL Detection | **Experimental** | Page-level detection across EN, TR, DE, FR, ES, PT, AR, JA, ZH, RU; Lingua adapter planned |
+| API Map & OpenAPI 3.0.3 Synthesis | **Experimental** | Form/script/network extraction, secret redaction, OpenAPI YAML, local Hono mock routes |
+| Native-Stack Project Reconstruction | **Experimental** | Multi-page starter scaffolds for `nextjs`, `react-vite`, `vue-vite`, `nuxt`, `wordpress`, `vanilla` |
+| Playwright Browser Engine | **Experimental** | `context.route()` sub-request filtering & screenshots when Chromium is installed; egress proxy isolation planned |
+| AI Agents, Visual Pixel-Diff & Persistent DB/Queue | **Planned** | LLM provider adapter, pixel-diff parity, and SQLite/PostgreSQL + durable queue |
 
 ---
 

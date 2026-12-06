@@ -1,0 +1,13 @@
+{
+  "websiteCapture": "available",
+  "securityGuards": "available",
+  "restApi": "available",
+  "browserCapture": "experimental",
+  "technologyDetection": "experimental",
+  "languageDetection": "experimental",
+  "apiSynthesis": "experimental",
+  "nativeReconstruction": "experimental",
+  "visualValidation": "planned",
+  "aiGeneration": "planned",
+  "persistentQueueAndDb": "planned"
+}

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { PassThrough, type Readable } from 'node:stream';
 import archiver from 'archiver';
 import { analyzeAndGenerateApi } from '../api-intel/api-analyzer.js';
 import { extractDesignSystem } from '../detection/design-system.js';
@@ -82,7 +83,19 @@ export class CaptureOrchestrator {
     return true;
   }
 
+  createCaptureJobQueued(options: CaptureOptions, requesterId = 'anonymous'): Promise<CaptureJobState> {
+    return this.initAndMaybeRun(options, requesterId, false);
+  }
+
   async createAndRunCapture(options: CaptureOptions, requesterId = 'anonymous'): Promise<CaptureJobState> {
+    return this.initAndMaybeRun(options, requesterId, true);
+  }
+
+  private async initAndMaybeRun(
+    options: CaptureOptions,
+    requesterId: string,
+    waitForCompletion: boolean
+  ): Promise<CaptureJobState> {
     const { url: validatedUrl } = await validateUrlSecurity(options.url, this.ssrfOptions);
     this.ownershipGuard.checkSensitivePageAbuse(validatedUrl.toString(), requesterId);
     this.ownershipGuard.appendAudit({
@@ -112,7 +125,13 @@ export class CaptureOrchestrator {
     };
     this.jobs.set(id, job);
 
-    await this.executeJob(job);
+    if (waitForCompletion) {
+      await this.executeJob(job);
+    } else {
+      setImmediate(() => {
+        void this.executeJob(job);
+      });
+    }
     return job;
   }
 
@@ -242,7 +261,7 @@ export class CaptureOrchestrator {
     fs.writeFileSync(full, JSON.stringify(data, null, 2), 'utf8');
   }
 
-  async createExportZipBuffer(id: string): Promise<Buffer> {
+  createExportZipStream(id: string): Readable {
     const job = this.jobs.get(id);
     if (!job) {
       throw new Error(`Capture job not found: ${id}`);
@@ -250,14 +269,22 @@ export class CaptureOrchestrator {
 
     auditWorkspaceForExport(job.workspaceDir);
 
+    const passThrough = new PassThrough();
+    const archive = archiver('zip', { zlib: { level: 6 } });
+    archive.on('error', (err) => passThrough.destroy(err));
+    archive.pipe(passThrough);
+    archive.directory(job.workspaceDir, false);
+    void archive.finalize();
+    return passThrough;
+  }
+
+  async createExportZipBuffer(id: string): Promise<Buffer> {
+    const stream = this.createExportZipStream(id);
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
-      const archive = archiver('zip', { zlib: { level: 6 } });
-      archive.on('data', (chunk: Buffer) => chunks.push(chunk));
-      archive.on('end', () => resolve(Buffer.concat(chunks)));
-      archive.on('error', reject);
-      archive.directory(job.workspaceDir, false);
-      void archive.finalize();
+      stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+      stream.on('end', () => resolve(Buffer.concat(chunks)));
+      stream.on('error', reject);
     });
   }
 }

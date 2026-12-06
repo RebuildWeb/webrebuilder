@@ -11,10 +11,17 @@ export function parseRobotsTxt(content: string, userAgent = 'WebRebuilderBot'): 
   const sitemaps: string[] = [];
 
   let activeAgents: string[] = [];
+  let sawRuleInGroup = false;
 
   for (const rawLine of lines) {
     const line = rawLine.split('#')[0]?.trim() ?? '';
-    if (!line) continue;
+    if (!line) {
+      if (sawRuleInGroup) {
+        activeAgents = [];
+        sawRuleInGroup = false;
+      }
+      continue;
+    }
 
     const colon = line.indexOf(':');
     if (colon === -1) continue;
@@ -32,10 +39,16 @@ export function parseRobotsTxt(content: string, userAgent = 'WebRebuilderBot'): 
       if (!rulesByAgent.has(ua)) {
         rulesByAgent.set(ua, { disallow: [], allow: [], crawlDelayMs: 0 });
       }
-      activeAgents = [ua];
+      if (sawRuleInGroup) {
+        activeAgents = [ua];
+        sawRuleInGroup = false;
+      } else {
+        activeAgents.push(ua);
+      }
       continue;
     }
 
+    sawRuleInGroup = true;
     for (const ua of activeAgents) {
       const bucket = rulesByAgent.get(ua);
       if (!bucket) continue;
@@ -77,6 +90,20 @@ export function isPathAllowedByRobots(pathname: string, rules: RobotsRules): boo
 
   if (longestDisallow === -1) return true;
   return longestAllow >= longestDisallow;
+}
+
+export function parseRetryAfterMs(headerValue: string | null): number {
+  if (!headerValue) return 1000;
+  const trimmed = headerValue.trim();
+  const secs = Number(trimmed);
+  if (!Number.isNaN(secs) && secs >= 0) {
+    return Math.min(secs * 1000, 10_000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    return Math.min(Math.max(0, dateMs - Date.now()), 10_000);
+  }
+  return 1000;
 }
 
 export function detectAntiBotChallenge(statusCode: number, html: string): string | null {

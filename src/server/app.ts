@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { CaptureOrchestrator } from '../capture/orchestrator.js';
@@ -9,7 +10,19 @@ const createCaptureSchema = z.object({
   maxDepth: z.number().int().min(0).max(6).optional(),
   enableBrowser: z.boolean().optional(),
   reconstruct: z.boolean().optional(),
-  targetStackOverride: z.string().optional()
+  targetStackOverride: z.string().optional(),
+  async: z.boolean().optional()
+});
+
+const issueVerificationSchema = z.object({
+  domain: z.string().min(1),
+  requesterId: z.string().min(1).optional()
+});
+
+const verifyOwnershipSchema = z.object({
+  domain: z.string().min(1),
+  requesterId: z.string().min(1).optional(),
+  originUrl: z.string().url().optional()
 });
 
 export interface ServerConfig {
@@ -179,14 +192,31 @@ export function createApp(config: ServerConfig): Hono {
     }
 
     try {
-      const job = await config.orchestrator.createAndRunCapture({
+      const captureOpts = {
         url: parsed.data.url,
         ...(parsed.data.maxPages !== undefined ? { maxPages: parsed.data.maxPages } : {}),
         ...(parsed.data.maxDepth !== undefined ? { maxDepth: parsed.data.maxDepth } : {}),
         ...(parsed.data.enableBrowser !== undefined ? { enableBrowser: parsed.data.enableBrowser } : {}),
         ...(parsed.data.reconstruct !== undefined ? { reconstruct: parsed.data.reconstruct } : {}),
         ...(parsed.data.targetStackOverride !== undefined ? { targetStackOverride: parsed.data.targetStackOverride } : {})
-      });
+      };
+
+      if (parsed.data.async) {
+        const job = await config.orchestrator.createCaptureJobQueued(captureOpts);
+        return c.json(
+          {
+            id: job.id,
+            status: job.status,
+            progress: job.progress,
+            eventsUrl: `/v1/captures/${job.id}/events`,
+            resultUrl: `/v1/captures/${job.id}`,
+            createdAt: job.createdAt
+          },
+          202
+        );
+      }
+
+      const job = await config.orchestrator.createAndRunCapture(captureOpts);
       return c.json(
         {
           id: job.id,
@@ -280,17 +310,68 @@ export function createApp(config: ServerConfig): Hono {
     return c.json(job.qualityReport ?? {});
   });
 
-  app.get('/v1/captures/:id/export', async (c) => {
+  app.get('/v1/captures/:id/export', (c) => {
     const id = c.req.param('id');
     const job = config.orchestrator.getJob(id);
     if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
-    const zipBuffer = await config.orchestrator.createExportZipBuffer(id);
-    return new Response(new Uint8Array(zipBuffer), {
+    const nodeStream = config.orchestrator.createExportZipStream(id);
+    const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+    return new Response(webStream, {
       headers: {
         'Content-Type': 'application/zip',
         'Content-Disposition': `attachment; filename="${id}.zip"`
       }
     });
+  });
+
+  app.post('/v1/captures/:id/cancel', (c) => {
+    const ok = config.orchestrator.cancelJob(c.req.param('id'));
+    if (!ok) return c.json({ error: { code: 'CANNOT_CANCEL', message: 'Capture not found or already finished' } }, 404);
+    return c.json({ cancelled: true });
+  });
+
+  app.get('/v1/captures/:id/events', (c) => {
+    const id = c.req.param('id');
+    const job = config.orchestrator.getJob(id);
+    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const payload = `event: progress\ndata: ${JSON.stringify({ id: job.id, status: job.status, progress: job.progress })}\n\n`;
+    return new Response(payload, {
+      headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' }
+    });
+  });
+
+  app.post('/v1/domains/verification', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = issueVerificationSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Valid domain is required' } }, 400);
+    }
+    const token = config.orchestrator.ownershipGuard.issueToken(
+      parsed.data.domain,
+      parsed.data.requesterId ?? 'anonymous'
+    );
+    return c.json(token, 201);
+  });
+
+  app.post('/v1/domains/verification/verify', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = verifyOwnershipSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Valid domain is required' } }, 400);
+    }
+    try {
+      const verified = await config.orchestrator.ownershipGuard.verifyDomainOwnership({
+        domain: parsed.data.domain,
+        requesterId: parsed.data.requesterId ?? 'anonymous',
+        ...(parsed.data.originUrl ? { originUrl: parsed.data.originUrl } : {})
+      });
+      return c.json(verified);
+    } catch (err) {
+      return c.json(
+        { error: { code: 'VERIFICATION_FAILED', message: err instanceof Error ? err.message : 'Verification failed' } },
+        403
+      );
+    }
   });
 
   app.delete('/v1/captures/:id', (c) => {
