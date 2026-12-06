@@ -27,9 +27,14 @@ const MIME_MAP: Record<string, string> = {
 };
 
 export async function startOfflineReplayServer(
-  offlineDir: string
+  offlineDir: string,
+  options: { disableJsReplay?: boolean } = {}
 ): Promise<{ url: string; close: () => Promise<void> }> {
   const root = path.resolve(offlineDir);
+  const cspHeader = options.disableJsReplay
+    ? "default-src 'self'; script-src 'none'; connect-src 'none'; form-action 'none'; frame-ancestors 'self'"
+    : "default-src 'self'; connect-src 'none'; form-action 'none'; frame-ancestors 'self'";
+
   const server = http.createServer((req, res) => {
     const reqPath = (req.url ?? '/').split('?')[0] ?? '/';
     const safeRel = reqPath === '/' ? 'pages/index.html' : reqPath.replace(/^\/+/, '');
@@ -53,7 +58,12 @@ export async function startOfflineReplayServer(
       }
     }
     const ext = path.extname(candidate).toLowerCase();
-    res.writeHead(200, { 'Content-Type': MIME_MAP[ext] ?? 'application/octet-stream' });
+    res.writeHead(200, {
+      'Content-Type': MIME_MAP[ext] ?? 'application/octet-stream',
+      'Content-Security-Policy': cspHeader,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer'
+    });
     fs.createReadStream(candidate).pipe(res);
   });
 

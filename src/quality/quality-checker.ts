@@ -1,18 +1,22 @@
 import type { ApiMapReport } from '../types/api.js';
-import type { CaptureManifest } from '../types/capture.js';
+import type { CaptureManifest, CaptureMode } from '../types/capture.js';
 import type { LanguageReport } from '../types/language.js';
 import type { QualityCategoryScore, QualityReport, ReconstructionResult } from '../types/reconstruction.js';
 import type { TechnologyReport } from '../types/technology.js';
 
 export function evaluateCaptureQuality(params: {
   captureId: string;
+  mode?: CaptureMode;
   manifest: CaptureManifest;
   technologyReport: TechnologyReport;
   languageReport: LanguageReport;
   apiMapReport: ApiMapReport;
   reconstruction?: ReconstructionResult;
+  textSimilarity?: number;
+  structuralSimilarity?: number;
 }): QualityReport {
   const { manifest, technologyReport, languageReport, apiMapReport, reconstruction } = params;
+  const mode = params.mode ?? 'editable-reconstruction';
 
   const totalAssetsAttempted = manifest.assets.length + manifest.missingResources.length;
   const assetCoverage =
@@ -43,14 +47,26 @@ export function evaluateCaptureQuality(params: {
 
   const reconScore = reconstruction && reconstruction.generatedFiles.length > 0 ? 100 : 0;
 
-  const categories: QualityCategoryScore[] = [
-    { category: 'Page coverage', weight: 0.2, score: pageCoverage, details: `${manifest.pages.length} page(s) captured.` },
-    { category: 'Asset capture coverage', weight: 0.2, score: assetCoverage, details: `${manifest.assets.length} captured, ${manifest.missingResources.length} missing.` },
-    { category: 'Technology detection reliability', weight: 0.2, score: avgTechConfidence, details: `${technologyReport.detections.length} detection(s) with evidence.` },
-    { category: 'Language detection reliability', weight: 0.15, score: langConfidence, details: `Primary: ${languageReport.primaryLanguage.name} (${languageReport.primaryLanguage.code}).` },
-    { category: 'API implementation completeness', weight: 0.1, score: apiScore, details: `${apiMapReport.endpoints.length} endpoint(s) analyzed.` },
-    { category: 'Reconstruction completeness', weight: 0.15, score: reconScore, details: reconstruction ? `${reconstruction.adapterName} (${reconstruction.generatedFiles.length} files)` : 'Not run' }
-  ];
+  const categories: QualityCategoryScore[] =
+    mode === 'analyze-only'
+      ? [
+          { category: 'Page discovery', weight: 0.4, score: pageCoverage, details: `${manifest.pages.length} page(s) inspected.` },
+          { category: 'Technology evidence', weight: 0.35, score: avgTechConfidence, details: `${technologyReport.detections.length} detection(s).` },
+          { category: 'Language detection', weight: 0.25, score: langConfidence, details: `Primary: ${languageReport.primaryLanguage.name}.` }
+        ]
+      : mode === 'archive'
+        ? [
+            { category: 'Page coverage', weight: 0.5, score: pageCoverage, details: `${manifest.pages.length} page(s) archived.` },
+            { category: 'Asset capture coverage', weight: 0.5, score: assetCoverage, details: `${manifest.assets.length} captured, ${manifest.missingResources.length} missing.` }
+          ]
+        : [
+            { category: 'Page coverage', weight: 0.2, score: pageCoverage, details: `${manifest.pages.length} page(s) captured.` },
+            { category: 'Asset capture coverage', weight: 0.2, score: assetCoverage, details: `${manifest.assets.length} captured, ${manifest.missingResources.length} missing.` },
+            { category: 'Technology detection', weight: 0.2, score: avgTechConfidence, details: `${technologyReport.detections.length} detection(s) with evidence.` },
+            { category: 'Language detection', weight: 0.15, score: langConfidence, details: `Primary: ${languageReport.primaryLanguage.name} (${languageReport.primaryLanguage.code}).` },
+            { category: 'API completeness', weight: 0.1, score: apiScore, details: `${apiMapReport.endpoints.length} endpoint(s) analyzed.` },
+            { category: 'Reconstruction scaffold', weight: 0.15, score: reconScore, details: reconstruction ? `${reconstruction.adapterName} (${reconstruction.generatedFiles.length} files)` : 'Not run' }
+          ];
 
   const overallScore = Math.round(
     categories.reduce((acc, c) => acc + c.score * c.weight, 0)
@@ -73,8 +89,15 @@ export function evaluateCaptureQuality(params: {
 
   return {
     captureId: params.captureId,
+    mode,
     generatedAt: new Date().toISOString(),
     overallScore,
+    dimensions: {
+      resourceCoverage: assetCoverage,
+      textSimilarity: params.textSimilarity ?? null,
+      structuralSimilarity: params.structuralSimilarity ?? null,
+      visualDiffStatus: 'not_measured'
+    },
     categories,
     checks,
     warnings

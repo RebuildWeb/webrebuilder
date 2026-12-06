@@ -51,8 +51,15 @@ export interface QualityCategoryScore {
 
 export interface QualityReport {
   captureId: string;
+  mode?: string;
   generatedAt: string;
   overallScore: number;
+  dimensions?: {
+    resourceCoverage: number;
+    textSimilarity: number | null;
+    structuralSimilarity: number | null;
+    visualDiffStatus: 'not_measured' | 'passed' | 'failed';
+  };
   categories: QualityCategoryScore[];
   checks: Array<{
     name: string;

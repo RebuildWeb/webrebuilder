@@ -4,9 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CaptureOrchestrator } from '../src/capture/orchestrator.js';
-import { isAiAndReconstructionAllowedBySignals, parseRobotsTxt } from '../src/capture/robots.js';
+import {
+  evaluateContentSignals,
+  isAiAndReconstructionAllowedBySignals,
+  parseRobotsTxt
+} from '../src/capture/robots.js';
+import { startOfflineReplayServer } from '../src/quality/replay-and-fidelity.js';
 import { neutralizeSensitiveForms } from '../src/security/ownership.js';
 import { FIXED_CRAWLER_USER_AGENT, SecurityError } from '../src/security/ssrf.js';
+import { createApp } from '../src/server/app.js';
 
 describe('Abuse Resistance, Content-Signal, Modes & Cost Model', () => {
   let server: http.Server;
@@ -66,8 +72,57 @@ describe('Abuse Resistance, Content-Signal, Modes & Cost Model', () => {
     expect(job.reconstruction).toBeUndefined();
     const report = JSON.parse(
       fs.readFileSync(path.join(job.workspaceDir, 'reports/capture-report.json'), 'utf8')
-    ) as { contentSignalDecision: { allowed: boolean } };
-    expect(report.contentSignalDecision.allowed).toBe(false);
+    ) as { contentSignalDecision: { aiInputAndReconstructionAllowed: boolean; aiTrainingAllowed: boolean; archivingAllowed: boolean } };
+    expect(report.contentSignalDecision.aiInputAndReconstructionAllowed).toBe(false);
+    expect(report.contentSignalDecision.aiTrainingAllowed).toBe(false);
+    expect(report.contentSignalDecision.archivingAllowed).toBe(true);
+  });
+
+  it('distinguishes ai-train=no, search=no, IETF Content-Usage, and reports unrecognized directives', () => {
+    const rules = parseRobotsTxt(
+      'User-agent: *\nContent-Signal: ai-train=no, search=no, unknown-flag=maybe\nContent-Usage: train-ai=n, ai-use=y\n'
+    );
+    const decision = evaluateContentSignals(rules);
+    expect(decision.archivingAllowed).toBe(true);
+    expect(decision.aiTrainingAllowed).toBe(false);
+    expect(decision.searchIndexingAllowed).toBe(false);
+    expect(decision.aiInputAndReconstructionAllowed).toBe(true);
+    expect(decision.unrecognizedDirectives).toContain('unknown-flag=maybe');
+  });
+
+  it('serves offline replay with strict CSP sandbox headers and supports archive search & tags', async () => {
+    const offlineDir = path.join(tempRoot, 'csp-offline');
+    fs.mkdirSync(path.join(offlineDir, 'pages'), { recursive: true });
+    fs.writeFileSync(path.join(offlineDir, 'pages', 'index.html'), '<html><body>Safe Replay</body></html>');
+
+    const replay = await startOfflineReplayServer(offlineDir, { disableJsReplay: true });
+    try {
+      const res = await fetch(replay.url);
+      expect(res.headers.get('content-security-policy')).toContain("script-src 'none'");
+      expect(res.headers.get('content-security-policy')).toContain("connect-src 'none'");
+    } finally {
+      await replay.close();
+    }
+
+    const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+    const app = createApp({ orchestrator });
+    const createRes = await app.request('/v1/captures', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: baseUrl, maxPages: 1 })
+    });
+    const created = (await createRes.json()) as { id: string };
+
+    const tagRes = await app.request(`/v1/captures/${created.id}/tags`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags: ['portal', 'demo'] })
+    });
+    expect(tagRes.status).toBe(200);
+
+    const searchRes = await app.request('/v1/captures?tag=portal');
+    const searchData = (await searchRes.json()) as { captures: Array<{ id: string }> };
+    expect(searchData.captures.some((c) => c.id === created.id)).toBe(true);
   });
 
   it('defaults unverified domains to analyze-only (no offline/reconstructed copy) and enforces daily quota', async () => {

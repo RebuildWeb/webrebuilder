@@ -21,12 +21,16 @@ import type { TechnologyReport } from '../types/technology.js';
 import { runBrowserCapture } from './browser-engine.js';
 import { runStaticCrawl } from './crawler.js';
 import { buildHar12, type HarLog } from './har-exporter.js';
-import { isAiAndReconstructionAllowedBySignals } from './robots.js';
+import {
+  evaluateContentSignals,
+  isAiAndReconstructionAllowedBySignals
+} from './robots.js';
 
 export interface CaptureJobState {
   id: string;
   options: CaptureOptions;
   status: CaptureStatus;
+  tags: string[];
   workspaceDir: string;
   createdAt: string;
   updatedAt: string;
@@ -132,6 +136,7 @@ export class CaptureOrchestrator {
       id,
       options: normalizedOptions,
       status: 'queued',
+      tags: [],
       workspaceDir,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -287,10 +292,13 @@ export class CaptureOrchestrator {
 
       const quality = evaluateCaptureQuality({
         captureId: job.id,
+        mode,
         manifest: crawl.manifest,
         technologyReport: techReport,
         languageReport: langReport,
         apiMapReport: apiIntel.report,
+        textSimilarity: fidelity.domTextSimilarity,
+        structuralSimilarity: fidelity.structuralSimilarity,
         ...(job.reconstruction ? { reconstruction: job.reconstruction } : {})
       });
       job.qualityReport = quality;
@@ -306,7 +314,7 @@ export class CaptureOrchestrator {
               : mode === 'faithful-offline'
                 ? 'Faithful offline mode: path-rewritten copy generated with sensitive forms neutralized.'
                 : 'Editable reconstruction mode: approximate DOM/asset scaffold generated; not original source.',
-        contentSignalDecision: signalCheck,
+        contentSignalDecision: evaluateContentSignals(crawl.robotsRules),
         neutralizedFormsCount: crawl.neutralizedFormsCount,
         fidelityLevel: job.options.fidelityLevel ?? 'structural',
         scope: job.options.scope ?? null,

@@ -3,6 +3,16 @@ export interface ContentSignals {
   aiInput?: boolean;
   search?: boolean;
   raw: string[];
+  unrecognizedDirectives: string[];
+}
+
+export interface ContentUsageDecision {
+  archivingAllowed: boolean;
+  searchIndexingAllowed: boolean;
+  aiTrainingAllowed: boolean;
+  aiInputAndReconstructionAllowed: boolean;
+  reasons: string[];
+  unrecognizedDirectives: string[];
 }
 
 export interface RobotsRules {
@@ -11,6 +21,41 @@ export interface RobotsRules {
   crawlDelayMs: number;
   sitemaps: string[];
   contentSignals: ContentSignals;
+}
+
+function parseSignalPairs(
+  rawValue: string,
+  target: ContentSignals,
+  isIetfUsage: boolean
+): void {
+  target.raw.push(`${isIetfUsage ? 'Content-Usage' : 'Content-Signal'}: ${rawValue}`);
+  for (const part of rawValue.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) {
+      target.unrecognizedDirectives.push(trimmed);
+      continue;
+    }
+    const k = trimmed.slice(0, eqIdx).trim().toLowerCase();
+    const v = trimmed.slice(eqIdx + 1).trim().toLowerCase();
+    const boolVal = v === 'yes' || v === 'y' ? true : v === 'no' || v === 'n' ? false : undefined;
+
+    if (boolVal === undefined) {
+      target.unrecognizedDirectives.push(trimmed);
+      continue;
+    }
+
+    if (k === 'ai-train' || k === 'train-ai') {
+      target.aiTrain = boolVal;
+    } else if (k === 'ai-input' || k === 'ai-use' || k === 'genai') {
+      target.aiInput = boolVal;
+    } else if (k === 'search') {
+      target.search = boolVal;
+    } else {
+      target.unrecognizedDirectives.push(trimmed);
+    }
+  }
 }
 
 export function parseRobotsTxt(content: string, userAgent = 'WebRebuilderBot'): RobotsRules {
@@ -52,7 +97,7 @@ export function parseRobotsTxt(content: string, userAgent = 'WebRebuilderBot'): 
           disallow: [],
           allow: [],
           crawlDelayMs: 0,
-          contentSignals: { raw: [] }
+          contentSignals: { raw: [], unrecognizedDirectives: [] }
         });
       }
       if (sawRuleInGroup) {
@@ -74,20 +119,21 @@ export function parseRobotsTxt(content: string, userAgent = 'WebRebuilderBot'): 
         const secs = Number(value);
         if (!Number.isNaN(secs) && secs >= 0) bucket.crawlDelayMs = Math.min(secs * 1000, 10_000);
       } else if (directive === 'content-signal' && value) {
-        bucket.contentSignals.raw.push(value);
-        for (const pair of value.split(',')) {
-          const [k, v] = pair.split('=').map((s) => s.trim().toLowerCase());
-          if (k === 'ai-train' && (v === 'yes' || v === 'no')) bucket.contentSignals.aiTrain = v === 'yes';
-          if (k === 'ai-input' && (v === 'yes' || v === 'no')) bucket.contentSignals.aiInput = v === 'yes';
-          if (k === 'search' && (v === 'yes' || v === 'no')) bucket.contentSignals.search = v === 'yes';
-        }
+        parseSignalPairs(value, bucket.contentSignals, false);
+      } else if (directive === 'content-usage' && value) {
+        parseSignalPairs(value, bucket.contentSignals, true);
       }
     }
   }
 
   const matched =
     rulesByAgent.get(userAgent.toLowerCase()) ??
-    rulesByAgent.get('*') ?? { disallow: [], allow: [], crawlDelayMs: 0, contentSignals: { raw: [] } };
+    rulesByAgent.get('*') ?? {
+      disallow: [],
+      allow: [],
+      crawlDelayMs: 0,
+      contentSignals: { raw: [], unrecognizedDirectives: [] }
+    };
 
   return {
     disallow: matched.disallow,
@@ -98,14 +144,41 @@ export function parseRobotsTxt(content: string, userAgent = 'WebRebuilderBot'): 
   };
 }
 
+export function evaluateContentSignals(rules: RobotsRules): ContentUsageDecision {
+  const reasons: string[] = [];
+  const aiTrainingAllowed = rules.contentSignals.aiTrain !== false;
+  const aiInputAndReconstructionAllowed = rules.contentSignals.aiInput !== false;
+  const searchIndexingAllowed = rules.contentSignals.search !== false;
+
+  if (!aiTrainingAllowed) {
+    reasons.push('Model training disallowed (ai-train=no / train-ai=n); standard archiving remains unaffected.');
+  }
+  if (!aiInputAndReconstructionAllowed) {
+    reasons.push('LLM/AI input disallowed (ai-input=no / ai-use=n); AI analysis and reconstruction are disabled.');
+  }
+  if (!searchIndexingAllowed) {
+    reasons.push('Search indexing disallowed (search=no).');
+  }
+
+  return {
+    archivingAllowed: true,
+    searchIndexingAllowed,
+    aiTrainingAllowed,
+    aiInputAndReconstructionAllowed,
+    reasons,
+    unrecognizedDirectives: rules.contentSignals.unrecognizedDirectives
+  };
+}
+
 export function isAiAndReconstructionAllowedBySignals(rules: RobotsRules): {
   allowed: boolean;
   reason?: string;
 } {
-  if (rules.contentSignals.aiTrain === false || rules.contentSignals.aiInput === false) {
+  const decision = evaluateContentSignals(rules);
+  if (!decision.aiInputAndReconstructionAllowed) {
     return {
       allowed: false,
-      reason: `Blocked by robots.txt Content-Signal (${rules.contentSignals.raw.join('; ')})`
+      reason: decision.reasons.join(' ')
     };
   }
   return { allowed: true };

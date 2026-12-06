@@ -268,13 +268,35 @@ export function createApp(config: ServerConfig): Hono {
   });
 
   app.get('/v1/captures', (c) => {
-    const list = config.orchestrator.listJobs().map((j) => ({
-      id: j.id,
-      url: j.options.url,
-      status: j.status,
-      createdAt: j.createdAt
-    }));
+    const q = c.req.query('q')?.toLowerCase();
+    const tag = c.req.query('tag')?.toLowerCase();
+    const list = config.orchestrator
+      .listJobs()
+      .filter((j) => {
+        if (q && !j.options.url.toLowerCase().includes(q) && !j.id.toLowerCase().includes(q)) return false;
+        if (tag && !j.tags.some((t) => t.toLowerCase() === tag)) return false;
+        return true;
+      })
+      .map((j) => ({
+        id: j.id,
+        url: j.options.url,
+        mode: j.options.mode ?? 'analyze-only',
+        status: j.status,
+        tags: j.tags,
+        createdAt: j.createdAt
+      }));
     return c.json({ captures: list });
+  });
+
+  app.patch('/v1/captures/:id/tags', async (c) => {
+    const job = config.orchestrator.getJob(c.req.param('id'));
+    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    const body = (await c.req.json().catch(() => null)) as { tags?: unknown } | null;
+    if (!body || !Array.isArray(body.tags) || !body.tags.every((t) => typeof t === 'string')) {
+      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'tags must be an array of strings' } }, 400);
+    }
+    job.tags = [...new Set(body.tags.map((t) => t.trim()).filter(Boolean))];
+    return c.json({ id: job.id, tags: job.tags });
   });
 
   app.get('/v1/captures/:id', (c) => {

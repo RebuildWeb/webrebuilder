@@ -144,6 +144,8 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
 
   const queue: Array<{ url: string; depth: number }> = [{ url: startCanonical, depth: 0 }];
   const visitedPages = new Set<string>();
+  const queryVariantCounts = new Map<string, number>();
+  const maxQueryVariantsPerPath = 5;
   const downloadedAssets = new Map<string, CapturedAsset>();
   const missingResources: MissingResource[] = [];
   const pages: CapturedPage[] = [];
@@ -159,7 +161,7 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
     allow: [],
     crawlDelayMs: 0,
     sitemaps: [],
-    contentSignals: { raw: [] }
+    contentSignals: { raw: [], unrecognizedDirectives: [] }
   };
   try {
     const robotsUrl = `${rootOrigin}/robots.txt`;
@@ -277,7 +279,15 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
           if (resolved.origin === rootOrigin && (resolved.protocol === 'http:' || resolved.protocol === 'https:')) {
             const canon = canonicalizeUrl(resolved.toString());
             discoveredLinks.push(canon);
-            if (!visitedPages.has(canon) && current.depth + 1 <= config.maxDepth) {
+            const variantKey = `${resolved.origin}${resolved.pathname}`;
+            const variantCount = queryVariantCounts.get(variantKey) ?? 0;
+            const hasQuery = resolved.search.length > 1;
+            if (
+              !visitedPages.has(canon) &&
+              current.depth + 1 <= config.maxDepth &&
+              (!hasQuery || variantCount < maxQueryVariantsPerPath)
+            ) {
+              if (hasQuery) queryVariantCounts.set(variantKey, variantCount + 1);
               queue.push({ url: canon, depth: current.depth + 1 });
             }
           }
