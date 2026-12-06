@@ -1,0 +1,47 @@
+{
+  "name": "@rebuildweb/webrebuilder",
+  "version": "0.1.0",
+  "description": "Open-source website capture, evidence-based technology detection, multilingual analysis, API synthesis, and native-stack project reconstruction platform.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "webrebuilder": "dist/cli/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/server/main.ts",
+    "start": "node dist/server/main.js",
+    "cli": "tsx src/cli/index.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "tsc --noEmit && node scripts/lint.mjs",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run build && npm test"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.13.7",
+    "archiver": "^7.0.1",
+    "cheerio": "^1.0.0",
+    "hono": "^4.7.5",
+    "zod": "^3.24.2"
+  },
+  "optionalDependencies": {
+    "playwright": "^1.51.1"
+  },
+  "devDependencies": {
+    "@types/archiver": "^6.0.2",
+    "@types/node": "^22.13.10",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/RebuildWeb/webrebuilder.git"
+  },
+  "homepage": "https://rebuildweb.github.io/products/webrebuilder/"
+}

@@ -1,0 +1,250 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import archiver from 'archiver';
+import { analyzeAndGenerateApi } from '../api-intel/api-analyzer.js';
+import { extractDesignSystem } from '../detection/design-system.js';
+import { LanguageDetectionEngine } from '../detection/language-engine.js';
+import { TechnologyDetectionEngine } from '../detection/technology-engine.js';
+import { evaluateCaptureQuality } from '../quality/quality-checker.js';
+import { ProjectBuilderRegistry } from '../reconstruction/project-builder.js';
+import { resolveSafeWorkspacePath, validateUrlSecurity, type SsrfOptions } from '../security/ssrf.js';
+import type { ApiMapReport } from '../types/api.js';
+import type { CaptureManifest, CaptureOptions, CaptureStatus, ScreenshotRecord } from '../types/capture.js';
+import type { LanguageReport } from '../types/language.js';
+import type { DesignSystemReport, QualityReport, ReconstructionResult } from '../types/reconstruction.js';
+import type { TechnologyReport } from '../types/technology.js';
+import { runBrowserCapture } from './browser-engine.js';
+import { runStaticCrawl } from './crawler.js';
+
+export interface CaptureJobState {
+  id: string;
+  options: CaptureOptions;
+  status: CaptureStatus;
+  workspaceDir: string;
+  createdAt: string;
+  updatedAt: string;
+  error?: string;
+  progress: {
+    phase: string;
+    message: string;
+    pagesCaptured: number;
+    assetsCaptured: number;
+  };
+  manifest?: CaptureManifest;
+  technologyReport?: TechnologyReport;
+  languageReport?: LanguageReport;
+  designSystem?: DesignSystemReport;
+  apiMapReport?: ApiMapReport;
+  reconstruction?: ReconstructionResult;
+  qualityReport?: QualityReport;
+  screenshots?: ScreenshotRecord[];
+}
+
+export class CaptureOrchestrator {
+  private readonly jobs = new Map<string, CaptureJobState>();
+  private readonly techEngine = new TechnologyDetectionEngine();
+  private readonly langEngine = new LanguageDetectionEngine();
+  private readonly builderRegistry = new ProjectBuilderRegistry();
+
+  constructor(
+    private readonly workspacesRoot: string,
+    private readonly ssrfOptions: SsrfOptions = {}
+  ) {
+    fs.mkdirSync(this.workspacesRoot, { recursive: true });
+  }
+
+  getJob(id: string): CaptureJobState | undefined {
+    return this.jobs.get(id);
+  }
+
+  listJobs(): CaptureJobState[] {
+    return [...this.jobs.values()];
+  }
+
+  deleteJob(id: string): boolean {
+    const job = this.jobs.get(id);
+    if (!job) return false;
+    fs.rmSync(job.workspaceDir, { recursive: true, force: true });
+    return this.jobs.delete(id);
+  }
+
+  cancelJob(id: string): boolean {
+    const job = this.jobs.get(id);
+    if (!job) return false;
+    if (job.status === 'completed' || job.status === 'failed') return false;
+    job.status = 'cancelled';
+    job.updatedAt = new Date().toISOString();
+    return true;
+  }
+
+  async createAndRunCapture(options: CaptureOptions): Promise<CaptureJobState> {
+    await validateUrlSecurity(options.url, this.ssrfOptions);
+
+    const id = `cap_${crypto.randomBytes(6).toString('hex')}`;
+    const workspaceDir = resolveSafeWorkspacePath(this.workspacesRoot, id);
+    fs.mkdirSync(workspaceDir, { recursive: true });
+
+    const job: CaptureJobState = {
+      id,
+      options,
+      status: 'queued',
+      workspaceDir,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      progress: {
+        phase: 'queued',
+        message: 'Capture job initialized',
+        pagesCaptured: 0,
+        assetsCaptured: 0
+      }
+    };
+    this.jobs.set(id, job);
+
+    await this.executeJob(job);
+    return job;
+  }
+
+  async executeJob(job: CaptureJobState): Promise<void> {
+    try {
+      job.status = 'crawling';
+      job.updatedAt = new Date().toISOString();
+
+      const crawl = await runStaticCrawl({
+        captureId: job.id,
+        rootUrl: job.options.url,
+        workspaceDir: job.workspaceDir,
+        maxPages: job.options.maxPages ?? 25,
+        maxDepth: job.options.maxDepth ?? 2,
+        ssrfOptions: this.ssrfOptions,
+        onProgress: (p) => {
+          job.progress = p;
+          job.updatedAt = new Date().toISOString();
+        }
+      });
+      job.manifest = crawl.manifest;
+
+      if ((job.status as CaptureStatus) === 'cancelled') return;
+
+      let networkObservations = [] as Awaited<ReturnType<typeof runBrowserCapture>>['networkObservations'];
+      if (job.options.enableBrowser) {
+        const browserRes = await runBrowserCapture(job.options.url, job.workspaceDir, this.ssrfOptions);
+        networkObservations = browserRes.networkObservations;
+        job.screenshots = browserRes.screenshots;
+      }
+
+      job.status = 'analyzing';
+      job.progress = {
+        phase: 'analyzing',
+        message: 'Running technology, language, and design-system analysis',
+        pagesCaptured: crawl.manifest.pages.length,
+        assetsCaptured: crawl.manifest.assets.length
+      };
+
+      const pagesList = crawl.manifest.pages.map((p) => ({
+        url: p.canonicalUrl,
+        html: crawl.pageContents.get(p.canonicalUrl) ?? '',
+        headers: p.headers
+      }));
+      const scriptsList = [...crawl.scriptContents.entries()].map(([url, content]) => ({ url, content }));
+      const stylesheetsList = [...crawl.stylesheetContents.entries()].map(([url, content]) => ({ url, content }));
+
+      const techReport = await this.techEngine.analyze(job.id, {
+        rootUrl: job.options.url,
+        pages: pagesList,
+        scripts: scriptsList,
+        stylesheets: stylesheetsList,
+        networkUrls: networkObservations.map((n) => n.url)
+      });
+      job.technologyReport = techReport;
+      this.writeReport(job.workspaceDir, 'reports/technology-report.json', techReport);
+
+      const langReport = this.langEngine.analyzePages(job.id, pagesList);
+      job.languageReport = langReport;
+      this.writeReport(job.workspaceDir, 'reports/language-report.json', langReport);
+
+      const design = extractDesignSystem(job.id, pagesList, stylesheetsList);
+      job.designSystem = design.report;
+      this.writeReport(job.workspaceDir, 'reports/design-system.json', design.report);
+      fs.writeFileSync(resolveSafeWorkspacePath(job.workspaceDir, 'reports/design-system.md'), design.markdown);
+      fs.writeFileSync(
+        resolveSafeWorkspacePath(job.workspaceDir, 'reports/components-analysis.md'),
+        design.componentsMarkdown
+      );
+
+      job.status = 'generating_api';
+      const apiIntel = analyzeAndGenerateApi({
+        captureId: job.id,
+        rootUrl: job.options.url,
+        workspaceDir: job.workspaceDir,
+        pages: pagesList,
+        scripts: scriptsList,
+        networkObservations,
+        technologyReport: techReport
+      });
+      job.apiMapReport = apiIntel.report;
+
+      if (job.options.reconstruct !== false) {
+        job.status = 'reconstructing';
+        const recon = await this.builderRegistry.reconstruct({
+          captureId: job.id,
+          workspaceDir: job.workspaceDir,
+          technologyReport: techReport,
+          languageReport: langReport,
+          designSystem: design.report,
+          pages: pagesList,
+          ...(job.options.targetStackOverride ? { targetStackOverride: job.options.targetStackOverride } : {})
+        });
+        job.reconstruction = recon;
+      }
+
+      job.status = 'validating';
+      const quality = evaluateCaptureQuality({
+        captureId: job.id,
+        manifest: crawl.manifest,
+        technologyReport: techReport,
+        languageReport: langReport,
+        apiMapReport: apiIntel.report,
+        ...(job.reconstruction ? { reconstruction: job.reconstruction } : {})
+      });
+      job.qualityReport = quality;
+      this.writeReport(job.workspaceDir, 'reports/quality-report.json', quality);
+
+      job.status = 'completed';
+      job.progress = {
+        phase: 'completed',
+        message: 'Capture, analysis, and reconstruction completed',
+        pagesCaptured: crawl.manifest.pages.length,
+        assetsCaptured: crawl.manifest.assets.length
+      };
+      job.updatedAt = new Date().toISOString();
+    } catch (err) {
+      job.status = 'failed';
+      job.error = err instanceof Error ? err.message : 'Unknown capture error';
+      job.updatedAt = new Date().toISOString();
+    }
+  }
+
+  private writeReport(workspaceDir: string, relPath: string, data: unknown): void {
+    const full = resolveSafeWorkspacePath(workspaceDir, relPath);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, JSON.stringify(data, null, 2), 'utf8');
+  }
+
+  async createExportZipBuffer(id: string): Promise<Buffer> {
+    const job = this.jobs.get(id);
+    if (!job) {
+      throw new Error(`Capture job not found: ${id}`);
+    }
+
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const archive = archiver('zip', { zlib: { level: 6 } });
+      archive.on('data', (chunk: Buffer) => chunks.push(chunk));
+      archive.on('end', () => resolve(Buffer.concat(chunks)));
+      archive.on('error', reject);
+      archive.directory(job.workspaceDir, false);
+      void archive.finalize();
+    });
+  }
+}
