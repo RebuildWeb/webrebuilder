@@ -1,13 +1,24 @@
+export interface ContentSignals {
+  aiTrain?: boolean;
+  aiInput?: boolean;
+  search?: boolean;
+  raw: string[];
+}
+
 export interface RobotsRules {
   disallow: string[];
   allow: string[];
   crawlDelayMs: number;
   sitemaps: string[];
+  contentSignals: ContentSignals;
 }
 
 export function parseRobotsTxt(content: string, userAgent = 'WebRebuilderBot'): RobotsRules {
   const lines = content.split(/\r?\n/);
-  const rulesByAgent = new Map<string, { disallow: string[]; allow: string[]; crawlDelayMs: number }>();
+  const rulesByAgent = new Map<
+    string,
+    { disallow: string[]; allow: string[]; crawlDelayMs: number; contentSignals: ContentSignals }
+  >();
   const sitemaps: string[] = [];
 
   let activeAgents: string[] = [];
@@ -37,7 +48,12 @@ export function parseRobotsTxt(content: string, userAgent = 'WebRebuilderBot'): 
     if (directive === 'user-agent') {
       const ua = value.toLowerCase();
       if (!rulesByAgent.has(ua)) {
-        rulesByAgent.set(ua, { disallow: [], allow: [], crawlDelayMs: 0 });
+        rulesByAgent.set(ua, {
+          disallow: [],
+          allow: [],
+          crawlDelayMs: 0,
+          contentSignals: { raw: [] }
+        });
       }
       if (sawRuleInGroup) {
         activeAgents = [ua];
@@ -57,20 +73,42 @@ export function parseRobotsTxt(content: string, userAgent = 'WebRebuilderBot'): 
       else if (directive === 'crawl-delay') {
         const secs = Number(value);
         if (!Number.isNaN(secs) && secs >= 0) bucket.crawlDelayMs = Math.min(secs * 1000, 10_000);
+      } else if (directive === 'content-signal' && value) {
+        bucket.contentSignals.raw.push(value);
+        for (const pair of value.split(',')) {
+          const [k, v] = pair.split('=').map((s) => s.trim().toLowerCase());
+          if (k === 'ai-train' && (v === 'yes' || v === 'no')) bucket.contentSignals.aiTrain = v === 'yes';
+          if (k === 'ai-input' && (v === 'yes' || v === 'no')) bucket.contentSignals.aiInput = v === 'yes';
+          if (k === 'search' && (v === 'yes' || v === 'no')) bucket.contentSignals.search = v === 'yes';
+        }
       }
     }
   }
 
   const matched =
     rulesByAgent.get(userAgent.toLowerCase()) ??
-    rulesByAgent.get('*') ?? { disallow: [], allow: [], crawlDelayMs: 0 };
+    rulesByAgent.get('*') ?? { disallow: [], allow: [], crawlDelayMs: 0, contentSignals: { raw: [] } };
 
   return {
     disallow: matched.disallow,
     allow: matched.allow,
     crawlDelayMs: matched.crawlDelayMs,
-    sitemaps
+    sitemaps,
+    contentSignals: matched.contentSignals
   };
+}
+
+export function isAiAndReconstructionAllowedBySignals(rules: RobotsRules): {
+  allowed: boolean;
+  reason?: string;
+} {
+  if (rules.contentSignals.aiTrain === false || rules.contentSignals.aiInput === false) {
+    return {
+      allowed: false,
+      reason: `Blocked by robots.txt Content-Signal (${rules.contentSignals.raw.join('; ')})`
+    };
+  }
+  return { allowed: true };
 }
 
 export function isPathAllowedByRobots(pathname: string, rules: RobotsRules): boolean {

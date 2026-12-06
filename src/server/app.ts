@@ -6,12 +6,21 @@ import { SecurityError } from '../security/ssrf.js';
 
 const createCaptureSchema = z.object({
   url: z.string().url(),
+  mode: z.enum(['analyze-only', 'archive', 'faithful-offline', 'editable-reconstruction']).optional(),
   maxPages: z.number().int().min(1).max(200).optional(),
   maxDepth: z.number().int().min(0).max(6).optional(),
   enableBrowser: z.boolean().optional(),
   reconstruct: z.boolean().optional(),
   targetStackOverride: z.string().optional(),
   fidelityLevel: z.enum(['structural', 'high-fidelity', 'pixel-perfect']).optional(),
+  aiConsent: z.boolean().optional(),
+  costLimits: z
+    .object({
+      maxBrowserMinutes: z.number().positive().optional(),
+      maxStorageBytes: z.number().int().positive().optional(),
+      maxLlmTokens: z.number().int().nonnegative().optional()
+    })
+    .optional(),
   scope: z
     .object({
       includePaths: z.array(z.string()).optional(),
@@ -201,12 +210,14 @@ export function createApp(config: ServerConfig): Hono {
     try {
       const captureOpts = {
         url: parsed.data.url,
+        ...(parsed.data.mode !== undefined ? { mode: parsed.data.mode } : {}),
         ...(parsed.data.maxPages !== undefined ? { maxPages: parsed.data.maxPages } : {}),
         ...(parsed.data.maxDepth !== undefined ? { maxDepth: parsed.data.maxDepth } : {}),
         ...(parsed.data.enableBrowser !== undefined ? { enableBrowser: parsed.data.enableBrowser } : {}),
         ...(parsed.data.reconstruct !== undefined ? { reconstruct: parsed.data.reconstruct } : {}),
         ...(parsed.data.targetStackOverride !== undefined ? { targetStackOverride: parsed.data.targetStackOverride } : {}),
         ...(parsed.data.fidelityLevel !== undefined ? { fidelityLevel: parsed.data.fidelityLevel } : {}),
+        ...(parsed.data.aiConsent !== undefined ? { aiConsent: parsed.data.aiConsent } : {}),
         ...(parsed.data.scope !== undefined
           ? {
               scope: {

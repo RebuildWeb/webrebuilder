@@ -1,0 +1,84 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { CaptureOrchestrator } from '../src/capture/orchestrator.js';
+import { isAiAndReconstructionAllowedBySignals, parseRobotsTxt } from '../src/capture/robots.js';
+import { neutralizeSensitiveForms } from '../src/security/ownership.js';
+import { FIXED_CRAWLER_USER_AGENT, SecurityError } from '../src/security/ssrf.js';
+
+describe('Abuse Resistance, Content-Signal, Modes & Cost Model', () => {
+  let server: http.Server;
+  let baseUrl: string;
+  let tempRoot: string;
+
+  beforeAll(async () => {
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webrebuilder-abuse-'));
+    server = http.createServer((req, res) => {
+      if (req.url === '/robots.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('User-agent: *\nAllow: /\nContent-Signal: ai-train=no, ai-input=no\n');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        '<!doctype html><html lang="en"><body><h1>Portal</h1><form action="/auth" method="POST"><input type="password" name="pw"><button type="submit">Sign in</button></form></body></html>'
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    if (typeof addr === 'object' && addr) baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it('uses a fixed non-configurable User-Agent pointing to /crawler/', () => {
+    expect(FIXED_CRAWLER_USER_AGENT).toBe('WebRebuilderBot/0.1 (+https://rebuildweb.github.io/crawler/)');
+  });
+
+  it('neutralizes credential and payment forms by default', () => {
+    const res = neutralizeSensitiveForms(
+      '<html><body><form action="/pay"><input type="password" name="pass"><button type="submit">Go</button></form></body></html>'
+    );
+    expect(res.neutralizedCount).toBe(1);
+    expect(res.html).toContain('action="#neutralized"');
+    expect(res.html).toContain('data-disabled-action="/pay"');
+    expect(res.html).toContain('disabled="disabled"');
+    expect(res.html).toContain('WebRebuilder Notice:');
+  });
+
+  it('parses Content-Signal directives and blocks reconstruction when ai-train=no / ai-input=no', async () => {
+    const rules = parseRobotsTxt('User-agent: *\nContent-Signal: ai-train=no, ai-input=no\n');
+    expect(rules.contentSignals.aiTrain).toBe(false);
+    expect(rules.contentSignals.aiInput).toBe(false);
+    expect(isAiAndReconstructionAllowedBySignals(rules).allowed).toBe(false);
+
+    const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+    const job = await orchestrator.createAndRunCapture({
+      url: baseUrl,
+      mode: 'editable-reconstruction',
+      maxPages: 1
+    });
+    expect(job.reconstruction).toBeUndefined();
+    const report = JSON.parse(
+      fs.readFileSync(path.join(job.workspaceDir, 'reports/capture-report.json'), 'utf8')
+    ) as { contentSignalDecision: { allowed: boolean } };
+    expect(report.contentSignalDecision.allowed).toBe(false);
+  });
+
+  it('defaults unverified domains to analyze-only (no offline/reconstructed copy) and enforces daily quota', async () => {
+    const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true }, 1);
+    const job = await orchestrator.createAndRunCapture({ url: baseUrl, maxPages: 1 }, 'user_quota');
+    expect(job.options.mode).toBe('analyze-only');
+    expect(fs.existsSync(path.join(job.workspaceDir, 'offline'))).toBe(false);
+    expect(fs.existsSync(path.join(job.workspaceDir, 'reconstructed'))).toBe(false);
+
+    await expect(
+      orchestrator.createAndRunCapture({ url: baseUrl, maxPages: 1 }, 'user_quota')
+    ).rejects.toThrow(SecurityError);
+  });
+});

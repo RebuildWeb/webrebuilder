@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import * as cheerio from 'cheerio';
 import { redactSecretText, safeFetchWithSsrf, SecurityError, type SsrfOptions } from './ssrf.js';
 
 export interface VerificationToken {
@@ -28,11 +29,30 @@ const SENSITIVE_PATH_PATTERNS = [
 
 export class OwnershipAndAbuseGuard {
   private readonly tokens = new Map<string, VerificationToken>();
+  private readonly dailyQuota = new Map<string, { date: string; count: number }>();
 
   constructor(
     private readonly workspacesRoot: string,
     private readonly dnsTxtResolver?: (domain: string) => Promise<string[]>
   ) {}
+
+  checkAndIncrementDailyQuota(requesterId: string, maxPerDay: number): void {
+    const today = new Date().toISOString().slice(0, 10);
+    const key = `${requesterId}:${today}`;
+    const entry = this.dailyQuota.get(key) ?? { date: today, count: 0 };
+    if (entry.count >= maxPerDay) {
+      this.appendAudit({
+        requesterId,
+        domain: '*',
+        action: 'daily_quota_check',
+        status: 'blocked',
+        reason: `Exceeded daily capture quota (${maxPerDay}/day)`
+      });
+      throw new SecurityError(`Daily capture quota exceeded (${maxPerDay} captures/day).`);
+    }
+    entry.count++;
+    this.dailyQuota.set(key, entry);
+  }
 
   issueToken(domain: string, requesterId: string, ttlMs = 30 * 60 * 1000): VerificationToken {
     const cleanDomain = domain.toLowerCase().trim();
@@ -154,4 +174,34 @@ export class OwnershipAndAbuseGuard {
     };
     fs.appendFileSync(logPath, JSON.stringify(line) + '\n', 'utf8');
   }
+}
+
+export function neutralizeSensitiveForms(html: string): { html: string; neutralizedCount: number } {
+  const $ = cheerio.load(html);
+  let neutralizedCount = 0;
+
+  $('form').each((_i, el) => {
+    const form = $(el);
+    const action = form.attr('action') ?? '';
+    const hasPassword = form.find('input[type="password"]').length > 0;
+    const looksSensitive =
+      hasPassword ||
+      /login|signin|sign-in|auth|checkout|payment|billing|card|bank/i.test(action) ||
+      form.find('input[name*="card" i], input[name*="password" i], input[name*="cvv" i]').length > 0;
+
+    if (looksSensitive) {
+      neutralizedCount++;
+      if (action) {
+        form.attr('data-disabled-action', action);
+      }
+      form.attr('action', '#neutralized');
+      form.attr('onsubmit', 'return false;');
+      form.find('button[type="submit"], input[type="submit"]').attr('disabled', 'disabled');
+      form.prepend(
+        '<div role="alert" style="background:#fef2f2;color:#991b1b;border:1px solid #fecaca;padding:8px 12px;margin-bottom:8px;font-size:13px;"><strong>WebRebuilder Notice:</strong> Credential and payment forms are neutralized by default in captured copies.</div>'
+      );
+    }
+  });
+
+  return { html: $.html(), neutralizedCount };
 }

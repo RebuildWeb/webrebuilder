@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as cheerio from 'cheerio';
+import { neutralizeSensitiveForms } from '../security/ownership.js';
 import { resolveSafeWorkspacePath, safeFetchWithSsrf, type SsrfOptions } from '../security/ssrf.js';
 import type {
   CaptureManifest,
@@ -23,12 +24,16 @@ export interface CrawlConfig {
   workspaceDir: string;
   maxPages: number;
   maxDepth: number;
+  neutralizeForms?: boolean;
+  skipOfflineWrite?: boolean;
   ssrfOptions?: SsrfOptions;
   onProgress?: (event: { phase: string; message: string; pagesCaptured: number; assetsCaptured: number }) => void;
 }
 
 export interface CrawlOutput {
   manifest: CaptureManifest;
+  robotsRules: RobotsRules;
+  neutralizedFormsCount: number;
   pageContents: Map<string, string>;
   scriptContents: Map<string, string>;
   stylesheetContents: Map<string, string>;
@@ -146,9 +151,16 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
   const scriptContents = new Map<string, string>();
   const stylesheetContents = new Map<string, string>();
   const dependencyEdges: Array<{ from: string; to: string; type: string }> = [];
+  let neutralizedFormsCount = 0;
 
   // Fetch and parse robots.txt (RFC 9309)
-  let robotsRules: RobotsRules = { disallow: [], allow: [], crawlDelayMs: 0, sitemaps: [] };
+  let robotsRules: RobotsRules = {
+    disallow: [],
+    allow: [],
+    crawlDelayMs: 0,
+    sitemaps: [],
+    contentSignals: { raw: [] }
+  };
   try {
     const robotsUrl = `${rootOrigin}/robots.txt`;
     const rRes = await safeFetchWithSsrf(robotsUrl, config.ssrfOptions);
@@ -347,7 +359,9 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
           const aHash = sha256(assetRes.bodyBuffer);
           const relAsset = assetLocalPath(assetRes.finalUrl, resType, aHash);
           writeWorkspaceFile(config.workspaceDir, path.posix.join('original', relAsset), assetRes.bodyBuffer);
-          writeWorkspaceFile(config.workspaceDir, path.posix.join('offline', relAsset), assetRes.bodyBuffer);
+          if (!config.skipOfflineWrite) {
+            writeWorkspaceFile(config.workspaceDir, path.posix.join('offline', relAsset), assetRes.bodyBuffer);
+          }
 
           if (resType === 'javascript') {
             scriptContents.set(assetUrl, assetRes.bodyBuffer.toString('utf8'));
@@ -422,7 +436,15 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
       rewriteAttr('script[src]', 'src');
       rewriteAttr('img[src]', 'src');
 
-      writeWorkspaceFile(config.workspaceDir, offlineRel, $offline.html());
+      if (!config.skipOfflineWrite) {
+        let offlineHtml = $offline.html();
+        if (config.neutralizeForms !== false) {
+          const neutralized = neutralizeSensitiveForms(offlineHtml);
+          offlineHtml = neutralized.html;
+          neutralizedFormsCount += neutralized.neutralizedCount;
+        }
+        writeWorkspaceFile(config.workspaceDir, offlineRel, offlineHtml);
+      }
 
       const headersObj: Record<string, string> = {};
       response.headers.forEach((v, k) => {
@@ -506,6 +528,8 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
 
   return {
     manifest,
+    robotsRules,
+    neutralizedFormsCount,
     pageContents,
     scriptContents,
     stylesheetContents

@@ -11,8 +11,15 @@ export type CaptureStatus =
 
 export type FidelityLevel = 'structural' | 'high-fidelity' | 'pixel-perfect';
 
+export type CaptureMode =
+  | 'analyze-only'
+  | 'archive'
+  | 'faithful-offline'
+  | 'editable-reconstruction';
+
 export interface CaptureOptions {
   url: string;
+  mode?: CaptureMode;
   maxPages?: number;
   maxDepth?: number;
   enableBrowser?: boolean;
@@ -22,6 +29,13 @@ export interface CaptureOptions {
   reconstruct?: boolean;
   targetStackOverride?: string;
   fidelityLevel?: FidelityLevel;
+  aiConsent?: boolean;
+  allowSensitiveFormsOverride?: boolean;
+  costLimits?: {
+    maxBrowserMinutes?: number;
+    maxStorageBytes?: number;
+    maxLlmTokens?: number;
+  };
   scope?: {
     includePaths?: string[];
     excludePaths?: string[];
@@ -82,6 +96,7 @@ export interface MissingResource {
 export interface CaptureManifest {
   captureId: string;
   rootUrl: string;
+  mode?: CaptureMode;
   createdAt: string;
   completedAt?: string;
   fidelityLevel?: FidelityLevel;

@@ -4,6 +4,9 @@ import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 
+export const FIXED_CRAWLER_USER_AGENT =
+  'WebRebuilderBot/0.1 (+https://rebuildweb.github.io/crawler/)';
+
 export class SecurityError extends Error {
   constructor(message: string) {
     super(message);
@@ -198,7 +201,7 @@ function pinnedRequest(
         method: 'GET',
         timeout: timeoutMs,
         headers: {
-          'User-Agent': 'WebRebuilderBot/0.1 (+https://rebuildweb.github.io/)',
+          'User-Agent': FIXED_CRAWLER_USER_AGENT,
           Host: target.host
         },
         lookup: (_hostname, opts, cb) => {

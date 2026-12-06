@@ -21,6 +21,7 @@ import type { TechnologyReport } from '../types/technology.js';
 import { runBrowserCapture } from './browser-engine.js';
 import { runStaticCrawl } from './crawler.js';
 import { buildHar12, type HarLog } from './har-exporter.js';
+import { isAiAndReconstructionAllowedBySignals } from './robots.js';
 
 export interface CaptureJobState {
   id: string;
@@ -57,7 +58,8 @@ export class CaptureOrchestrator {
 
   constructor(
     private readonly workspacesRoot: string,
-    private readonly ssrfOptions: SsrfOptions = {}
+    private readonly ssrfOptions: SsrfOptions = {},
+    private readonly dailyCaptureQuota = Number(process.env.WEBREBUILDER_DAILY_CAPTURE_QUOTA ?? '100')
   ) {
     fs.mkdirSync(this.workspacesRoot, { recursive: true });
     this.ownershipGuard = new OwnershipAndAbuseGuard(this.workspacesRoot);
@@ -101,11 +103,24 @@ export class CaptureOrchestrator {
     waitForCompletion: boolean
   ): Promise<CaptureJobState> {
     const { url: validatedUrl } = await validateUrlSecurity(options.url, this.ssrfOptions);
+    this.ownershipGuard.checkAndIncrementDailyQuota(requesterId, this.dailyCaptureQuota);
     this.ownershipGuard.checkSensitivePageAbuse(validatedUrl.toString(), requesterId);
+
+    const isVerified = this.ownershipGuard.isDomainVerified(validatedUrl.hostname, requesterId);
+    const resolvedMode =
+      options.mode ??
+      (options.reconstruct === true
+        ? 'editable-reconstruction'
+        : isVerified
+          ? 'editable-reconstruction'
+          : 'analyze-only');
+
+    const normalizedOptions: CaptureOptions = { ...options, mode: resolvedMode };
+
     this.ownershipGuard.appendAudit({
       requesterId,
       domain: validatedUrl.hostname,
-      action: 'capture_start',
+      action: `capture_start:${resolvedMode}`,
       status: 'allowed'
     });
 
@@ -115,7 +130,7 @@ export class CaptureOrchestrator {
 
     const job: CaptureJobState = {
       id,
-      options,
+      options: normalizedOptions,
       status: 'queued',
       workspaceDir,
       createdAt: new Date().toISOString(),
@@ -144,12 +159,18 @@ export class CaptureOrchestrator {
       job.status = 'crawling';
       job.updatedAt = new Date().toISOString();
 
+      const mode = job.options.mode ?? 'editable-reconstruction';
+      const skipOfflineWrite = mode === 'analyze-only' || mode === 'archive';
+      const canOverrideForms = Boolean(job.options.allowSensitiveFormsOverride);
+
       const crawl = await runStaticCrawl({
         captureId: job.id,
         rootUrl: job.options.url,
         workspaceDir: job.workspaceDir,
         maxPages: job.options.maxPages ?? 25,
         maxDepth: job.options.maxDepth ?? 2,
+        neutralizeForms: !canOverrideForms,
+        skipOfflineWrite,
         ssrfOptions: this.ssrfOptions,
         onProgress: (p) => {
           job.progress = p;
@@ -234,7 +255,13 @@ export class CaptureOrchestrator {
       });
       job.apiMapReport = apiIntel.report;
 
-      if (job.options.reconstruct !== false) {
+      const signalCheck = isAiAndReconstructionAllowedBySignals(crawl.robotsRules);
+      const shouldReconstruct =
+        mode === 'editable-reconstruction' &&
+        job.options.reconstruct !== false &&
+        signalCheck.allowed;
+
+      if (shouldReconstruct) {
         job.status = 'reconstructing';
         const recon = await this.builderRegistry.reconstruct({
           captureId: job.id,
@@ -270,8 +297,26 @@ export class CaptureOrchestrator {
       this.writeReport(job.workspaceDir, 'reports/quality-report.json', quality);
       this.writeReport(job.workspaceDir, 'reports/capture-report.json', {
         captureId: job.id,
+        mode,
+        modeLimitations:
+          mode === 'analyze-only'
+            ? 'Analysis only: no offline or reconstructed copy was generated.'
+            : mode === 'archive'
+              ? 'Archive mode: original resources captured without offline rewriting or code reconstruction.'
+              : mode === 'faithful-offline'
+                ? 'Faithful offline mode: path-rewritten copy generated with sensitive forms neutralized.'
+                : 'Editable reconstruction mode: approximate DOM/asset scaffold generated; not original source.',
+        contentSignalDecision: signalCheck,
+        neutralizedFormsCount: crawl.neutralizedFormsCount,
         fidelityLevel: job.options.fidelityLevel ?? 'structural',
         scope: job.options.scope ?? null,
+        costEstimate: {
+          browserMinutes: job.options.enableBrowser ? Number(((browserPagesVisited.length || 1) * 0.25).toFixed(2)) : 0,
+          storageBytes: crawl.manifest.assets.reduce((sum, a) => sum + a.sizeBytes, 0) +
+            crawl.manifest.pages.reduce((sum, p) => sum + p.sizeBytes, 0),
+          llmTokens: 0,
+          limits: job.options.costLimits ?? null
+        },
         pagesOpenedInBrowser: browserPagesVisited,
         pagesStaticOnly: crawl.manifest.pages
           .map((p) => p.canonicalUrl)
