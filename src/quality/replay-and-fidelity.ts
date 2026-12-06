@@ -30,16 +30,33 @@ export async function startOfflineReplayServer(
   offlineDir: string,
   options: { disableJsReplay?: boolean } = {}
 ): Promise<{ url: string; close: () => Promise<void> }> {
-  const root = path.resolve(offlineDir);
-  const cspHeader = options.disableJsReplay
-    ? "default-src 'self'; script-src 'none'; connect-src 'none'; form-action 'none'; frame-ancestors 'self'"
-    : "default-src 'self'; connect-src 'none'; form-action 'none'; frame-ancestors 'self'";
+  const root = fs.realpathSync(path.resolve(offlineDir));
+  const disableJs = options.disableJsReplay !== false;
+  const cspHeader = disableJs
+    ? "default-src 'self'; script-src 'none'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'"
+    : "default-src 'self'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'";
+
+  const isInsideRoot = (targetPath: string): boolean => {
+    try {
+      const realTarget = fs.realpathSync(targetPath);
+      const rel = path.relative(root, realTarget);
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    } catch {
+      return false;
+    }
+  };
 
   const server = http.createServer((req, res) => {
     const reqPath = (req.url ?? '/').split('?')[0] ?? '/';
+    if (reqPath.includes('\0') || reqPath.includes('..')) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
     const safeRel = reqPath === '/' ? 'pages/index.html' : reqPath.replace(/^\/+/, '');
     let candidate = path.resolve(root, safeRel);
-    if (!candidate.startsWith(root)) {
+    const initialRel = path.relative(root, candidate);
+    if (initialRel.startsWith('..') || path.isAbsolute(initialRel)) {
       res.writeHead(403);
       res.end('Forbidden');
       return;
@@ -49,13 +66,19 @@ export async function startOfflineReplayServer(
     }
     if (!fs.existsSync(candidate)) {
       const pageCandidate = path.resolve(root, 'pages', safeRel, 'index.html');
-      if (pageCandidate.startsWith(root) && fs.existsSync(pageCandidate)) {
+      const pRel = path.relative(root, pageCandidate);
+      if (!pRel.startsWith('..') && !path.isAbsolute(pRel) && fs.existsSync(pageCandidate)) {
         candidate = pageCandidate;
       } else {
         res.writeHead(404);
         res.end('Not Found');
         return;
       }
+    }
+    if (!isInsideRoot(candidate)) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
     }
     const ext = path.extname(candidate).toLowerCase();
     res.writeHead(200, {

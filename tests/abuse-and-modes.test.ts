@@ -95,11 +95,20 @@ describe('Abuse Resistance, Content-Signal, Modes & Cost Model', () => {
     fs.mkdirSync(path.join(offlineDir, 'pages'), { recursive: true });
     fs.writeFileSync(path.join(offlineDir, 'pages', 'index.html'), '<html><body>Safe Replay</body></html>');
 
-    const replay = await startOfflineReplayServer(offlineDir, { disableJsReplay: true });
+    const replay = await startOfflineReplayServer(offlineDir);
     try {
       const res = await fetch(replay.url);
+      // Default CSP must disable JS (script-src 'none')
       expect(res.headers.get('content-security-policy')).toContain("script-src 'none'");
       expect(res.headers.get('content-security-policy')).toContain("connect-src 'none'");
+
+      // Symlink escape check
+      const outsideFile = path.join(tempRoot, 'secret-outside.txt');
+      fs.writeFileSync(outsideFile, 'SECRET');
+      const symlinkPath = path.join(offlineDir, 'leak.txt');
+      fs.symlinkSync(outsideFile, symlinkPath);
+      const leakRes = await fetch(`${replay.url}/leak.txt`);
+      expect(leakRes.status).toBe(403);
     } finally {
       await replay.close();
     }
@@ -123,6 +132,35 @@ describe('Abuse Resistance, Content-Signal, Modes & Cost Model', () => {
     const searchRes = await app.request('/v1/captures?tag=portal');
     const searchData = (await searchRes.json()) as { captures: Array<{ id: string }> };
     expect(searchData.captures.some((c) => c.id === created.id)).toBe(true);
+  });
+
+  it('allows reconstruction when only ai-train=no is set (without ai-input=no) and caps quality score', async () => {
+    const trainOnlyServer = http.createServer((req, res) => {
+      if (req.url === '/robots.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('User-agent: *\nAllow: /\nContent-Signal: ai-train=no\n');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html lang="en"><body><h1>Train Opt-Out Only</h1></body></html>');
+    });
+    await new Promise<void>((resolve) => trainOnlyServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = trainOnlyServer.address();
+    const url = typeof addr === 'object' && addr ? `http://127.0.0.1:${addr.port}` : '';
+
+    try {
+      const orchestrator = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+      const job = await orchestrator.createAndRunCapture({
+        url,
+        mode: 'editable-reconstruction',
+        maxPages: 1
+      });
+      expect(job.reconstruction).toBeDefined();
+      const reconCategory = job.qualityReport?.categories.find((c) => c.category === 'Reconstruction scaffold');
+      expect(reconCategory?.score).toBeLessThanOrEqual(75);
+    } finally {
+      await new Promise<void>((resolve) => trainOnlyServer.close(() => resolve()));
+    }
   });
 
   it('defaults unverified domains to analyze-only (no offline/reconstructed copy) and enforces daily quota', async () => {

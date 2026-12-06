@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveSafeWorkspacePath, validateUrlSecurity, type SsrfOptions } from '../security/ssrf.js';
+import {
+  FIXED_CRAWLER_USER_AGENT,
+  resolveSafeWorkspacePath,
+  safeFetchWithSsrf,
+  validateUrlSecurity,
+  type SsrfOptions
+} from '../security/ssrf.js';
 import type { NetworkObservation, ScreenshotRecord } from '../types/capture.js';
 import {
   CONSENT_BANNER_SELECTORS,
@@ -86,17 +92,33 @@ export async function runBrowserCapture(
   const maxScrollMs = options.maxScrollMs ?? 2500;
 
   try {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      userAgent: FIXED_CRAWLER_USER_AGENT
+    });
 
     await context.route('**/*', async (route) => {
-      const reqUrl = route.request().url();
+      const req = route.request();
+      const reqUrl = req.url();
       if (!reqUrl.startsWith('http://') && !reqUrl.startsWith('https://')) {
         await route.abort('blockedbyclient');
         return;
       }
+      if (req.method().toUpperCase() !== 'GET') {
+        await route.abort('blockedbyclient');
+        return;
+      }
       try {
-        await validateUrlSecurity(reqUrl, ssrfOptions);
-        await route.continue();
+        const fetched = await safeFetchWithSsrf(reqUrl, ssrfOptions);
+        const headersObj: Record<string, string> = {};
+        fetched.response.headers.forEach((v, k) => {
+          headersObj[k] = v;
+        });
+        await route.fulfill({
+          status: fetched.response.status,
+          headers: headersObj,
+          body: fetched.bodyBuffer
+        });
       } catch {
         await route.abort('blockedbyclient');
       }

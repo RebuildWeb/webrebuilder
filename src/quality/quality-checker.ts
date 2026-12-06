@@ -24,7 +24,12 @@ export function evaluateCaptureQuality(params: {
       ? 100
       : Math.round((manifest.assets.length / totalAssetsAttempted) * 100);
 
-  const pageCoverage = manifest.pages.length > 0 ? 100 : 0;
+  const failedHtmlCount = manifest.missingResources.filter((r) => r.resourceType === 'html').length;
+  const totalPagesAttempted = manifest.pages.length + failedHtmlCount;
+  const pageCoverage =
+    totalPagesAttempted === 0
+      ? 0
+      : Math.round((manifest.pages.length / totalPagesAttempted) * 100);
 
   const avgTechConfidence =
     technologyReport.detections.length === 0
@@ -45,7 +50,11 @@ export function evaluateCaptureQuality(params: {
             100
         );
 
-  const reconScore = reconstruction && reconstruction.generatedFiles.length > 0 ? 100 : 0;
+  // Cap reconstruction score at 75 until real build & visual pixel-diff validation run
+  const reconScore =
+    !reconstruction || reconstruction.generatedFiles.length === 0
+      ? 0
+      : Math.min(75, 40 + Math.min(35, reconstruction.generatedFiles.length * 5));
 
   const categories: QualityCategoryScore[] =
     mode === 'analyze-only'
