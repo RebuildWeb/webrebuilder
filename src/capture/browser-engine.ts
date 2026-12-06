@@ -59,6 +59,21 @@ export async function runBrowserCapture(
 
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+
+    await context.route('**/*', async (route) => {
+      const reqUrl = route.request().url();
+      if (!reqUrl.startsWith('http://') && !reqUrl.startsWith('https://')) {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      try {
+        await validateUrlSecurity(reqUrl, ssrfOptions);
+        await route.continue();
+      } catch {
+        await route.abort('blockedbyclient');
+      }
+    });
+
     const page = await context.newPage();
 
     page.on('console', (msg) => {

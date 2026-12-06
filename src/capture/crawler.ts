@@ -9,6 +9,12 @@ import type {
   CapturedPage,
   MissingResource
 } from '../types/capture.js';
+import {
+  detectAntiBotChallenge,
+  isPathAllowedByRobots,
+  parseRobotsTxt,
+  type RobotsRules
+} from './robots.js';
 
 export interface CrawlConfig {
   captureId: string;
@@ -139,6 +145,18 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
   const scriptContents = new Map<string, string>();
   const stylesheetContents = new Map<string, string>();
 
+  // Fetch and parse robots.txt (RFC 9309)
+  let robotsRules: RobotsRules = { disallow: [], allow: [], crawlDelayMs: 0, sitemaps: [] };
+  try {
+    const robotsUrl = `${rootOrigin}/robots.txt`;
+    const rRes = await safeFetchWithSsrf(robotsUrl, config.ssrfOptions);
+    if (rRes.response.ok) {
+      robotsRules = parseRobotsTxt(rRes.bodyBuffer.toString('utf8'));
+    }
+  } catch {
+    // robots.txt optional if unreachable
+  }
+
   // Try sitemap.xml discovery (non-fatal if missing)
   try {
     const sitemapUrl = `${rootOrigin}/sitemap.xml`;
@@ -164,11 +182,49 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
   while (queue.length > 0 && pages.length < config.maxPages) {
     const current = queue.shift()!;
     if (visitedPages.has(current.url) || current.depth > config.maxDepth) continue;
+
+    const currentPathname = new URL(current.url).pathname;
+    if (!isPathAllowedByRobots(currentPathname, robotsRules)) {
+      missingResources.push({
+        url: current.url,
+        referringPage: current.url,
+        resourceType: 'html',
+        reason: 'Disallowed by robots.txt (RFC 9309)'
+      });
+      continue;
+    }
+
+    if (robotsRules.crawlDelayMs > 0 && pages.length > 0) {
+      await new Promise((r) => setTimeout(r, robotsRules.crawlDelayMs));
+    }
+
     visitedPages.add(current.url);
 
     try {
-      const { response, finalUrl, bodyBuffer } = await safeFetchWithSsrf(current.url, config.ssrfOptions);
+      let fetched = await safeFetchWithSsrf(current.url, config.ssrfOptions);
+      // Honor 429 / 503 with bounded exponential backoff
+      for (let attempt = 0; attempt < 2 && (fetched.response.status === 429 || fetched.response.status === 503); attempt++) {
+        const retryAfter = Number(fetched.response.headers.get('retry-after') ?? '1');
+        const waitMs = Math.min(Math.max(retryAfter * 1000, 300 * (attempt + 1)), 3000);
+        await new Promise((r) => setTimeout(r, waitMs));
+        fetched = await safeFetchWithSsrf(current.url, config.ssrfOptions);
+      }
+
+      const { response, finalUrl, bodyBuffer } = fetched;
       const contentType = response.headers.get('content-type') ?? 'text/html';
+
+      const rawText = bodyBuffer.toString('utf8');
+      const challengeReason = detectAntiBotChallenge(response.status, rawText);
+      if (challengeReason) {
+        missingResources.push({
+          url: current.url,
+          referringPage: current.url,
+          resourceType: 'html',
+          statusCode: response.status,
+          reason: `${challengeReason} — stopped without bypassing`
+        });
+        break;
+      }
 
       if (!response.ok) {
         missingResources.push({

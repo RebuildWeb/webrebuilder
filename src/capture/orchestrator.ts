@@ -8,6 +8,8 @@ import { LanguageDetectionEngine } from '../detection/language-engine.js';
 import { TechnologyDetectionEngine } from '../detection/technology-engine.js';
 import { evaluateCaptureQuality } from '../quality/quality-checker.js';
 import { ProjectBuilderRegistry } from '../reconstruction/project-builder.js';
+import { auditWorkspaceForExport } from '../security/archive-guard.js';
+import { OwnershipAndAbuseGuard } from '../security/ownership.js';
 import { resolveSafeWorkspacePath, validateUrlSecurity, type SsrfOptions } from '../security/ssrf.js';
 import type { ApiMapReport } from '../types/api.js';
 import type { CaptureManifest, CaptureOptions, CaptureStatus, ScreenshotRecord } from '../types/capture.js';
@@ -46,12 +48,14 @@ export class CaptureOrchestrator {
   private readonly techEngine = new TechnologyDetectionEngine();
   private readonly langEngine = new LanguageDetectionEngine();
   private readonly builderRegistry = new ProjectBuilderRegistry();
+  readonly ownershipGuard: OwnershipAndAbuseGuard;
 
   constructor(
     private readonly workspacesRoot: string,
     private readonly ssrfOptions: SsrfOptions = {}
   ) {
     fs.mkdirSync(this.workspacesRoot, { recursive: true });
+    this.ownershipGuard = new OwnershipAndAbuseGuard(this.workspacesRoot);
   }
 
   getJob(id: string): CaptureJobState | undefined {
@@ -78,8 +82,15 @@ export class CaptureOrchestrator {
     return true;
   }
 
-  async createAndRunCapture(options: CaptureOptions): Promise<CaptureJobState> {
-    await validateUrlSecurity(options.url, this.ssrfOptions);
+  async createAndRunCapture(options: CaptureOptions, requesterId = 'anonymous'): Promise<CaptureJobState> {
+    const { url: validatedUrl } = await validateUrlSecurity(options.url, this.ssrfOptions);
+    this.ownershipGuard.checkSensitivePageAbuse(validatedUrl.toString(), requesterId);
+    this.ownershipGuard.appendAudit({
+      requesterId,
+      domain: validatedUrl.hostname,
+      action: 'capture_start',
+      status: 'allowed'
+    });
 
     const id = `cap_${crypto.randomBytes(6).toString('hex')}`;
     const workspaceDir = resolveSafeWorkspacePath(this.workspacesRoot, id);
@@ -236,6 +247,8 @@ export class CaptureOrchestrator {
     if (!job) {
       throw new Error(`Capture job not found: ${id}`);
     }
+
+    auditWorkspaceForExport(job.workspaceDir);
 
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];

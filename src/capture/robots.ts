@@ -1,0 +1,101 @@
+export interface RobotsRules {
+  disallow: string[];
+  allow: string[];
+  crawlDelayMs: number;
+  sitemaps: string[];
+}
+
+export function parseRobotsTxt(content: string, userAgent = 'WebRebuilderBot'): RobotsRules {
+  const lines = content.split(/\r?\n/);
+  const rulesByAgent = new Map<string, { disallow: string[]; allow: string[]; crawlDelayMs: number }>();
+  const sitemaps: string[] = [];
+
+  let activeAgents: string[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.split('#')[0]?.trim() ?? '';
+    if (!line) continue;
+
+    const colon = line.indexOf(':');
+    if (colon === -1) continue;
+
+    const directive = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+
+    if (directive === 'sitemap' && value) {
+      sitemaps.push(value);
+      continue;
+    }
+
+    if (directive === 'user-agent') {
+      const ua = value.toLowerCase();
+      if (!rulesByAgent.has(ua)) {
+        rulesByAgent.set(ua, { disallow: [], allow: [], crawlDelayMs: 0 });
+      }
+      activeAgents = [ua];
+      continue;
+    }
+
+    for (const ua of activeAgents) {
+      const bucket = rulesByAgent.get(ua);
+      if (!bucket) continue;
+      if (directive === 'disallow' && value) bucket.disallow.push(value);
+      else if (directive === 'allow' && value) bucket.allow.push(value);
+      else if (directive === 'crawl-delay') {
+        const secs = Number(value);
+        if (!Number.isNaN(secs) && secs >= 0) bucket.crawlDelayMs = Math.min(secs * 1000, 10_000);
+      }
+    }
+  }
+
+  const matched =
+    rulesByAgent.get(userAgent.toLowerCase()) ??
+    rulesByAgent.get('*') ?? { disallow: [], allow: [], crawlDelayMs: 0 };
+
+  return {
+    disallow: matched.disallow,
+    allow: matched.allow,
+    crawlDelayMs: matched.crawlDelayMs,
+    sitemaps
+  };
+}
+
+export function isPathAllowedByRobots(pathname: string, rules: RobotsRules): boolean {
+  let longestAllow = -1;
+  for (const a of rules.allow) {
+    if (pathname.startsWith(a) && a.length > longestAllow) {
+      longestAllow = a.length;
+    }
+  }
+
+  let longestDisallow = -1;
+  for (const d of rules.disallow) {
+    if (d === '/' || pathname.startsWith(d)) {
+      if (d.length > longestDisallow) longestDisallow = d.length;
+    }
+  }
+
+  if (longestDisallow === -1) return true;
+  return longestAllow >= longestDisallow;
+}
+
+export function detectAntiBotChallenge(statusCode: number, html: string): string | null {
+  const lower = html.toLowerCase();
+  if (
+    lower.includes('cf-turnstile') ||
+    lower.includes('challenges.cloudflare.com') ||
+    (statusCode === 403 && lower.includes('just a moment'))
+  ) {
+    return 'Cloudflare Turnstile / bot challenge detected';
+  }
+  if (lower.includes('g-recaptcha') || lower.includes('www.google.com/recaptcha')) {
+    return 'reCAPTCHA challenge detected';
+  }
+  if (lower.includes('hcaptcha.com/1/api.js') || lower.includes('h-captcha')) {
+    return 'hCaptcha challenge detected';
+  }
+  if (lower.includes('verify you are human')) {
+    return 'Human verification gate detected';
+  }
+  return null;
+}

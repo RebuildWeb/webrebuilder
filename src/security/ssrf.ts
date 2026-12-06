@@ -1,4 +1,6 @@
 import dns from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 
@@ -9,12 +11,15 @@ export class SecurityError extends Error {
   }
 }
 
+export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+
 export interface SsrfOptions {
   allowPrivateNetworkForTest?: boolean;
   allowedDomains?: string[];
   maxRedirects?: number;
   timeoutMs?: number;
   maxBytes?: number;
+  dnsLookup?: DnsLookupFn;
 }
 
 const BLOCKED_HOSTNAMES = new Set([
@@ -43,11 +48,17 @@ function inCidr4(ip: string, base: string, prefixLen: number): boolean {
 export function isPrivateIp(ipRaw: string): boolean {
   const ip = ipRaw.trim().toLowerCase();
 
-  // Handle IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
   if (ip.startsWith('::ffff:')) {
     const mapped = ip.slice(7);
     if (net.isIPv4(mapped)) {
       return isPrivateIp(mapped);
+    }
+    const hexMatch = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1]!, 16);
+      const lo = parseInt(hexMatch[2]!, 16);
+      const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isPrivateIp(dotted);
     }
   }
 
@@ -55,30 +66,27 @@ export function isPrivateIp(ipRaw: string): boolean {
     return (
       inCidr4(ip, '0.0.0.0', 8) ||
       inCidr4(ip, '10.0.0.0', 8) ||
-      inCidr4(ip, '100.64.0.0', 10) || // CGNAT
-      inCidr4(ip, '127.0.0.0', 8) || // Loopback
-      inCidr4(ip, '169.254.0.0', 16) || // Link-local & cloud metadata
-      inCidr4(ip, '172.16.0.0', 12) || // Private RFC 1918
+      inCidr4(ip, '100.64.0.0', 10) ||
+      inCidr4(ip, '127.0.0.0', 8) ||
+      inCidr4(ip, '169.254.0.0', 16) ||
+      inCidr4(ip, '172.16.0.0', 12) ||
       inCidr4(ip, '192.0.0.0', 24) ||
       inCidr4(ip, '192.0.2.0', 24) ||
-      inCidr4(ip, '192.168.0.0', 16) || // Private RFC 1918
+      inCidr4(ip, '192.168.0.0', 16) ||
       inCidr4(ip, '198.18.0.0', 15) ||
       inCidr4(ip, '198.51.100.0', 24) ||
       inCidr4(ip, '203.0.113.0', 24) ||
-      inCidr4(ip, '224.0.0.0', 4) || // Multicast
-      inCidr4(ip, '240.0.0.0', 4) // Reserved
+      inCidr4(ip, '224.0.0.0', 4) ||
+      inCidr4(ip, '240.0.0.0', 4)
     );
   }
 
   if (net.isIPv6(ip)) {
     if (ip === '::' || ip === '::1') return true;
-    // Unique local (fc00::/7)
     if (ip.startsWith('fc') || ip.startsWith('fd')) return true;
-    // Link-local (fe80::/10)
     if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
       return true;
     }
-    // Multicast (ff00::/8)
     if (ip.startsWith('ff')) return true;
     return false;
   }
@@ -86,7 +94,10 @@ export function isPrivateIp(ipRaw: string): boolean {
   return true;
 }
 
-export async function validateUrlSecurity(rawUrl: string, options: SsrfOptions = {}): Promise<URL> {
+export async function validateUrlSecurity(
+  rawUrl: string,
+  options: SsrfOptions = {}
+): Promise<{ url: URL; pinnedIp: string; pinnedFamily: number }> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -102,7 +113,8 @@ export async function validateUrlSecurity(rawUrl: string, options: SsrfOptions =
     throw new SecurityError('URLs with embedded credentials are not allowed.');
   }
 
-  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const hostname = rawHost.replace(/\.+$/, '');
   if (!hostname) {
     throw new SecurityError('URL must contain a valid hostname.');
   }
@@ -117,28 +129,35 @@ export async function validateUrlSecurity(rawUrl: string, options: SsrfOptions =
   }
 
   if (options.allowPrivateNetworkForTest) {
-    return parsed;
+    const family = net.isIPv6(hostname) ? 6 : 4;
+    const pinnedIp = net.isIP(hostname) ? hostname : '127.0.0.1';
+    return { url: parsed, pinnedIp, pinnedFamily: family };
   }
 
   if (
     BLOCKED_HOSTNAMES.has(hostname) ||
     hostname.endsWith('.local') ||
     hostname.endsWith('.internal') ||
-    hostname.endsWith('.localhost')
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.nip.io') ||
+    hostname.endsWith('.sslip.io')
   ) {
-    throw new SecurityError(`Blocked internal hostname: ${hostname}`);
+    throw new SecurityError(`Blocked internal or wildcard-DNS hostname: ${hostname}`);
   }
 
   if (net.isIP(hostname)) {
     if (isPrivateIp(hostname)) {
       throw new SecurityError(`Blocked private or reserved IP address: ${hostname}`);
     }
-    return parsed;
+    return { url: parsed, pinnedIp: hostname, pinnedFamily: net.isIPv6(hostname) ? 6 : 4 };
   }
+
+  const lookupFn: DnsLookupFn =
+    options.dnsLookup ?? ((h) => dns.lookup(h, { all: true }));
 
   let addresses: Array<{ address: string; family: number }>;
   try {
-    addresses = await dns.lookup(hostname, { all: true });
+    addresses = await lookupFn(hostname);
   } catch {
     throw new SecurityError(`DNS resolution failed for hostname: ${hostname}`);
   }
@@ -155,75 +174,111 @@ export async function validateUrlSecurity(rawUrl: string, options: SsrfOptions =
     }
   }
 
-  return parsed;
+  const primary = addresses[0]!;
+  return { url: parsed, pinnedIp: primary.address, pinnedFamily: primary.family };
+}
+
+function pinnedRequest(
+  target: URL,
+  pinnedIp: string,
+  pinnedFamily: number,
+  timeoutMs: number,
+  maxBytes: number
+): Promise<{ status: number; headers: Headers; bodyBuffer: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const isHttps = target.protocol === 'https:';
+    const lib = isHttps ? https : http;
+
+    const req = lib.request(
+      {
+        protocol: target.protocol,
+        hostname: target.hostname,
+        port: target.port || (isHttps ? 443 : 80),
+        path: `${target.pathname}${target.search}`,
+        method: 'GET',
+        timeout: timeoutMs,
+        headers: {
+          'User-Agent': 'WebRebuilderBot/0.1 (+https://rebuildweb.github.io/)',
+          Host: target.host
+        },
+        lookup: (_hostname, _opts, cb) => {
+          cb(null, pinnedIp, pinnedFamily);
+        }
+      },
+      (res) => {
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (Array.isArray(v)) headers.set(k, v.join(', '));
+          else if (v !== undefined) headers.set(k, v);
+        }
+
+        const contentLength = Number(headers.get('content-length') ?? '0');
+        if (contentLength > maxBytes) {
+          res.destroy();
+          reject(new SecurityError(`Response size (${contentLength} bytes) exceeds limit (${maxBytes} bytes).`));
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on('data', (chunk: Buffer) => {
+          total += chunk.byteLength;
+          if (total > maxBytes) {
+            res.destroy();
+            reject(new SecurityError(`Streamed response exceeded ${maxBytes} bytes limit.`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 500,
+            headers,
+            bodyBuffer: Buffer.concat(chunks)
+          });
+        });
+        res.on('error', reject);
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+    });
+    req.on('error', reject);
+    req.end();
+  });
 }
 
 export async function safeFetchWithSsrf(
   rawUrl: string,
   options: SsrfOptions = {}
-): Promise<{ response: Response; finalUrl: string; bodyBuffer: Buffer }> {
+): Promise<{ response: { ok: boolean; status: number; headers: Headers }; finalUrl: string; bodyBuffer: Buffer }> {
   const maxRedirects = options.maxRedirects ?? 5;
   const timeoutMs = options.timeoutMs ?? 15_000;
   const maxBytes = options.maxBytes ?? 10 * 1024 * 1024;
 
   let currentUrl = rawUrl;
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const validated = await validateUrlSecurity(currentUrl, options);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const { url, pinnedIp, pinnedFamily } = await validateUrlSecurity(currentUrl, options);
+    const res = await pinnedRequest(url, pinnedIp, pinnedFamily, timeoutMs, maxBytes);
 
-    let response: Response;
-    try {
-      response = await fetch(validated.toString(), {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'RebuildWeb-WebRebuilder/0.1 (+https://rebuildweb.github.io)'
-        }
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
       if (!location) {
-        throw new SecurityError(`Redirect (${response.status}) missing Location header.`);
+        throw new SecurityError(`Redirect (${res.status}) missing Location header.`);
       }
-      currentUrl = new URL(location, validated).toString();
+      currentUrl = new URL(location, url).toString();
       continue;
     }
 
-    const contentLength = Number(response.headers.get('content-length') ?? '0');
-    if (contentLength > maxBytes) {
-      throw new SecurityError(`Response size (${contentLength} bytes) exceeds limit (${maxBytes} bytes).`);
-    }
-
-    const reader = response.body?.getReader();
-    if (!reader) {
-      return { response, finalUrl: validated.toString(), bodyBuffer: Buffer.alloc(0) };
-    }
-
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel();
-          throw new SecurityError(`Streamed response exceeded ${maxBytes} bytes limit.`);
-        }
-        chunks.push(value);
-      }
-    }
-
     return {
-      response,
-      finalUrl: validated.toString(),
-      bodyBuffer: Buffer.concat(chunks)
+      response: {
+        ok: res.status >= 200 && res.status < 300,
+        status: res.status,
+        headers: res.headers
+      },
+      finalUrl: url.toString(),
+      bodyBuffer: res.bodyBuffer
     };
   }
 
