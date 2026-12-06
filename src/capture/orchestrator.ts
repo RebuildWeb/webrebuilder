@@ -8,6 +8,7 @@ import { analyzeAndGenerateApi } from '../api-intel/api-analyzer.js';
 import { extractDesignSystem } from '../detection/design-system.js';
 import { LanguageDetectionEngine } from '../detection/language-engine.js';
 import { TechnologyDetectionEngine } from '../detection/technology-engine.js';
+import { validateReconstructedProject, type BuildValidationResult } from '../quality/build-validator.js';
 import { evaluateCaptureQuality } from '../quality/quality-checker.js';
 import { measureDomFidelity, type FidelityReport } from '../quality/replay-and-fidelity.js';
 import { ProjectBuilderRegistry } from '../reconstruction/project-builder.js';
@@ -27,6 +28,7 @@ import type { TechnologyReport } from '../types/technology.js';
 import { runBrowserCapture } from './browser-engine.js';
 import { runStaticCrawl } from './crawler.js';
 import { buildHar12, type HarLog } from './har-exporter.js';
+import { createWaczExportStream } from './wacz-exporter.js';
 import {
   evaluateContentSignals,
   isAiAndReconstructionAllowedBySignals
@@ -56,6 +58,7 @@ export interface CaptureJobState {
   reconstruction?: ReconstructionResult;
   qualityReport?: QualityReport;
   fidelityReport?: FidelityReport;
+  buildValidation?: BuildValidationResult;
   harLog?: HarLog;
   screenshots?: ScreenshotRecord[];
 }
@@ -405,6 +408,8 @@ export class CaptureOrchestrator {
           ...(job.options.targetStackOverride ? { targetStackOverride: job.options.targetStackOverride } : {})
         });
         job.reconstruction = recon;
+        const reconDir = resolveSafeWorkspacePath(job.workspaceDir, 'reconstructed');
+        job.buildValidation = validateReconstructedProject(reconDir);
       }
 
       job.status = 'validating';
@@ -519,6 +524,7 @@ export class CaptureOrchestrator {
         behaviorsRun,
         bannersDismissed,
         consoleErrors: browserConsoleErrors,
+        buildValidation: job.buildValidation ?? null,
         fidelity,
         skippedOrFailedResources: crawl.manifest.missingResources,
         cannotReproduce: [
@@ -564,6 +570,18 @@ export class CaptureOrchestrator {
     archive.directory(job.workspaceDir, false);
     void archive.finalize();
     return passThrough;
+  }
+
+  createExportWaczStream(id: string): Readable {
+    const job = this.jobs.get(id);
+    if (!job || !job.manifest) {
+      throw new Error(`Capture manifest not found: ${id}`);
+    }
+    auditWorkspaceForExport(job.workspaceDir);
+    return createWaczExportStream({
+      manifest: job.manifest,
+      workspaceDir: job.workspaceDir
+    });
   }
 
   async createExportZipBuffer(id: string): Promise<Buffer> {

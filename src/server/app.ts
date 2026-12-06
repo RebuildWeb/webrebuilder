@@ -472,12 +472,36 @@ export function createApp(config: ServerConfig): Hono {
   app.get('/v1/captures/:id/export', (c) => {
     const { job, errorResponse } = getOwnedJob(c);
     if (errorResponse || !job) return errorResponse!;
+    const format = c.req.query('format')?.toLowerCase();
+    if (format === 'wacz') {
+      const nodeStream = config.orchestrator.createExportWaczStream(job.id);
+      const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+      return new Response(webStream, {
+        headers: {
+          'Content-Type': 'application/wacz',
+          'Content-Disposition': `attachment; filename="${job.id}.wacz"`
+        }
+      });
+    }
     const nodeStream = config.orchestrator.createExportZipStream(job.id);
     const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
     return new Response(webStream, {
       headers: {
         'Content-Type': 'application/zip',
         'Content-Disposition': `attachment; filename="${job.id}.zip"`
+      }
+    });
+  });
+
+  app.get('/v1/captures/:id/wacz', (c) => {
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
+    const nodeStream = config.orchestrator.createExportWaczStream(job.id);
+    const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+    return new Response(webStream, {
+      headers: {
+        'Content-Type': 'application/wacz',
+        'Content-Disposition': `attachment; filename="${job.id}.wacz"`
       }
     });
   });

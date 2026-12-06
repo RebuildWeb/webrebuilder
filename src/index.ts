@@ -19,4 +19,8 @@ export * from './api-intel/api-analyzer.js';
 export * from './reconstruction/project-builder.js';
 export * from './quality/quality-checker.js';
 export * from './quality/replay-and-fidelity.js';
+export * from './quality/visual-diff.js';
+export * from './quality/build-validator.js';
+export * from './capture/wacz-exporter.js';
+export * from './ai/provider.js';
 export * from './server/app.js';
