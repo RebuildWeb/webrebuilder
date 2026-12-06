@@ -24,6 +24,10 @@ export interface CrawlConfig {
   workspaceDir: string;
   maxPages: number;
   maxDepth: number;
+  scope?: {
+    includePaths?: string[];
+    excludePaths?: string[];
+  };
   neutralizeForms?: boolean;
   skipOfflineWrite?: boolean;
   ssrfOptions?: SsrfOptions;
@@ -200,6 +204,23 @@ export async function runStaticCrawl(config: CrawlConfig): Promise<CrawlOutput> 
     if (visitedPages.has(current.url) || current.depth > config.maxDepth) continue;
 
     const currentPathname = new URL(current.url).pathname;
+    if (config.scope?.excludePaths?.some((p) => currentPathname.startsWith(p))) {
+      missingResources.push({
+        url: current.url,
+        referringPage: current.url,
+        resourceType: 'html',
+        reason: 'Excluded by scope.excludePaths'
+      });
+      continue;
+    }
+    if (
+      config.scope?.includePaths &&
+      config.scope.includePaths.length > 0 &&
+      current.depth > 0 &&
+      !config.scope.includePaths.some((p) => currentPathname.startsWith(p))
+    ) {
+      continue;
+    }
     if (!isPathAllowedByRobots(currentPathname, robotsRules)) {
       missingResources.push({
         url: current.url,

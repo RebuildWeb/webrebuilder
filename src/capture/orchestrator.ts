@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough, type Readable } from 'node:stream';
 import archiver from 'archiver';
 import { analyzeAndGenerateApi } from '../api-intel/api-analyzer.js';
@@ -64,6 +65,7 @@ export class CaptureOrchestrator {
   private readonly techEngine = new TechnologyDetectionEngine();
   private readonly langEngine = new LanguageDetectionEngine();
   private readonly builderRegistry = new ProjectBuilderRegistry();
+  private readonly db: DatabaseSync;
   readonly ownershipGuard: OwnershipAndAbuseGuard;
 
   constructor(
@@ -73,6 +75,73 @@ export class CaptureOrchestrator {
   ) {
     fs.mkdirSync(this.workspacesRoot, { recursive: true });
     this.ownershipGuard = new OwnershipAndAbuseGuard(this.workspacesRoot);
+    this.db = new DatabaseSync(path.join(this.workspacesRoot, 'webrebuilder.db'));
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS captures (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        workspace_dir TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    this.loadPersistedJobs();
+  }
+
+  private loadPersistedJobs(): void {
+    const rows = this.db
+      .prepare('SELECT id, owner_id, status, workspace_dir, options_json, tags_json, created_at, updated_at FROM captures')
+      .all() as Array<{
+      id: string;
+      owner_id: string;
+      status: CaptureStatus;
+      workspace_dir: string;
+      options_json: string;
+      tags_json: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+    for (const r of rows) {
+      if (!fs.existsSync(r.workspace_dir)) continue;
+      this.jobs.set(r.id, {
+        id: r.id,
+        ownerId: r.owner_id,
+        status: r.status,
+        workspaceDir: r.workspace_dir,
+        options: JSON.parse(r.options_json) as CaptureOptions,
+        tags: JSON.parse(r.tags_json) as string[],
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        progress: {
+          phase: r.status,
+          message: `Loaded persisted job (${r.status})`,
+          pagesCaptured: 0,
+          assetsCaptured: 0
+        }
+      });
+    }
+  }
+
+  saveJobState(job: CaptureJobState): void {
+    this.db
+      .prepare(
+        `INSERT INTO captures (id, owner_id, status, workspace_dir, options_json, tags_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET status = excluded.status, tags_json = excluded.tags_json, updated_at = excluded.updated_at`
+      )
+      .run(
+        job.id,
+        job.ownerId,
+        job.status,
+        job.workspaceDir,
+        JSON.stringify(job.options),
+        JSON.stringify(job.tags),
+        job.createdAt,
+        job.updatedAt
+      );
   }
 
   getJob(id: string): CaptureJobState | undefined {
@@ -88,6 +157,7 @@ export class CaptureOrchestrator {
     if (!job) return false;
     if (requesterId && job.ownerId !== requesterId) return false;
     fs.rmSync(job.workspaceDir, { recursive: true, force: true });
+    this.db.prepare('DELETE FROM captures WHERE id = ?').run(id);
     return this.jobs.delete(id);
   }
 
@@ -174,6 +244,7 @@ export class CaptureOrchestrator {
       }
     };
     this.jobs.set(id, job);
+    this.saveJobState(job);
 
     if (waitForCompletion) {
       await this.executeJob(job);
@@ -200,6 +271,7 @@ export class CaptureOrchestrator {
         workspaceDir: job.workspaceDir,
         maxPages: job.options.maxPages ?? 25,
         maxDepth: job.options.maxDepth ?? 2,
+        ...(job.options.scope ? { scope: job.options.scope } : {}),
         neutralizeForms: !canOverrideForms,
         skipOfflineWrite,
         ssrfOptions: this.ssrfOptions,
@@ -323,9 +395,18 @@ export class CaptureOrchestrator {
       // Compare original HTML against actual offline/reconstructed target (never against itself)
       let targetHtmlForFidelity: string | null = null;
       if (mode === 'editable-reconstruction') {
-        const reconHtmlPath = resolveSafeWorkspacePath(job.workspaceDir, 'reconstructed/index.html');
-        if (fs.existsSync(reconHtmlPath)) {
-          targetHtmlForFidelity = fs.readFileSync(reconHtmlPath, 'utf8');
+        for (const rel of [
+          'reconstructed/index.html',
+          'reconstructed/src/app/page.tsx',
+          'reconstructed/pages/index.vue',
+          'reconstructed/src/App.vue',
+          'reconstructed/index.php'
+        ]) {
+          const p = resolveSafeWorkspacePath(job.workspaceDir, rel);
+          if (fs.existsSync(p)) {
+            targetHtmlForFidelity = fs.readFileSync(p, 'utf8');
+            break;
+          }
         }
       } else if (mode === 'faithful-offline') {
         const offlineHtmlPath = resolveSafeWorkspacePath(job.workspaceDir, 'offline/pages/index.html');
@@ -423,10 +504,12 @@ export class CaptureOrchestrator {
         assetsCaptured: crawl.manifest.assets.length
       };
       job.updatedAt = new Date().toISOString();
+      this.saveJobState(job);
     } catch (err) {
       job.status = 'failed';
       job.error = err instanceof Error ? err.message : 'Unknown capture error';
       job.updatedAt = new Date().toISOString();
+      this.saveJobState(job);
     }
   }
 

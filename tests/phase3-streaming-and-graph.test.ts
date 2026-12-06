@@ -108,6 +108,49 @@ describe('Streaming ZIP, Async Jobs, Dependency Graph & Multi-Page Reconstructio
     const sseRes = await app.request(asyncJob.eventsUrl);
     expect(sseRes.status).toBe(200);
     expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+
+    // Wait for background async job to finish before afterAll cleans tempRoot
+    for (let i = 0; i < 40; i++) {
+      const st = orchestrator.getJob(asyncJob.id)?.status;
+      if (st === 'completed' || st === 'failed' || st === 'cancelled') break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  });
+
+  it('enforces scope.excludePaths, exposes /dependencies, and persists capture jobs across restarts', async () => {
+    const orchestrator = new CaptureOrchestrator(tempRoot, {
+      allowPrivateNetworkForTest: true,
+      allowUnverifiedReconstructionForTest: true
+    });
+    const app = createApp({ orchestrator });
+
+    const res = await app.request('/v1/captures', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: baseUrl,
+        maxPages: 5,
+        maxDepth: 1,
+        scope: { excludePaths: ['/about'] }
+      })
+    });
+    expect(res.status).toBe(201);
+    const created = (await res.json()) as { id: string };
+
+    const pagesRes = await app.request(`/v1/captures/${created.id}/pages`);
+    const pagesData = (await pagesRes.json()) as { pages: Array<{ canonicalUrl: string }> };
+    expect(pagesData.pages.some((p) => p.canonicalUrl.endsWith('/about'))).toBe(false);
+
+    const depRes = await app.request(`/v1/captures/${created.id}/dependencies`);
+    expect(depRes.status).toBe(200);
+    const depData = (await depRes.json()) as { edges: unknown[] };
+    expect(depData.edges.length).toBeGreaterThan(0);
+
+    // Simulate process restart with a fresh CaptureOrchestrator pointing at same tempRoot
+    const restarted = new CaptureOrchestrator(tempRoot, { allowPrivateNetworkForTest: true });
+    const reloaded = restarted.getJob(created.id);
+    expect(reloaded).toBeDefined();
+    expect(reloaded?.status).toBe('completed');
   });
 
   it('merges consecutive User-agent lines in robots.txt and parses HTTP-date Retry-After', () => {

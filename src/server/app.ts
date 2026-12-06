@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { Readable } from 'node:stream';
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { CaptureOrchestrator, type CaptureJobState } from '../capture/orchestrator.js';
-import { SecurityError } from '../security/ssrf.js';
+import { resolveSafeWorkspacePath, SecurityError } from '../security/ssrf.js';
 
 const createCaptureSchema = z.object({
   url: z.string().url(),
@@ -346,7 +347,40 @@ export function createApp(config: ServerConfig): Hono {
       return c.json({ error: { code: 'VALIDATION_ERROR', message: 'tags must be an array of strings' } }, 400);
     }
     job.tags = [...new Set(body.tags.map((t) => t.trim()).filter(Boolean))];
+    config.orchestrator.saveJobState(job);
     return c.json({ id: job.id, tags: job.tags });
+  });
+
+  app.get('/v1/captures/:id/dependencies', (c) => {
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
+    const depPath = resolveSafeWorkspacePath(job.workspaceDir, 'reports/dependency-graph.json');
+    if (!fs.existsSync(depPath)) return c.json({ nodes: [], edges: [] });
+    return c.json(JSON.parse(fs.readFileSync(depPath, 'utf8')));
+  });
+
+  app.post('/v1/captures/:id/analyze', async (c) => {
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
+    await config.orchestrator.executeJob(job);
+    return c.json({ id: job.id, status: job.status, primaryStack: job.technologyReport?.primaryStack ?? null });
+  });
+
+  app.post('/v1/captures/:id/reconstruct', async (c) => {
+    const { job, errorResponse } = getOwnedJob(c);
+    if (errorResponse || !job) return errorResponse!;
+    const requesterId = deriveRequesterId(c);
+    const domain = new URL(job.options.url).hostname;
+    if (!config.orchestrator.ownershipGuard.isDomainVerified(domain, requesterId)) {
+      return c.json(
+        { error: { code: 'DOMAIN_VERIFICATION_REQUIRED', message: `Domain "${domain}" must be verified before reconstruction.` } },
+        403
+      );
+    }
+    job.options.mode = 'editable-reconstruction';
+    job.options.reconstruct = true;
+    await config.orchestrator.executeJob(job);
+    return c.json({ id: job.id, status: job.status, reconstruction: job.reconstruction ?? null });
   });
 
   app.get('/v1/captures/:id', (c) => {

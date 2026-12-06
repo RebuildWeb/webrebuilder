@@ -110,6 +110,13 @@ export async function runBrowserCapture(
       }
       try {
         const fetched = await safeFetchWithSsrf(reqUrl, ssrfOptions);
+        if (req.isNavigationRequest() && fetched.finalUrl !== reqUrl) {
+          await route.fulfill({
+            status: 302,
+            headers: { location: fetched.finalUrl }
+          });
+          return;
+        }
         const headersObj: Record<string, string> = {};
         fetched.response.headers.forEach((v, k) => {
           headersObj[k] = v;
