@@ -19,7 +19,7 @@
     "check": "npm run typecheck && npm run build && npm test"
   },
   "dependencies": {
-    "@hono/node-server": "^1.13.7",
+    "@hono/node-server": "^2.1.11",
     "archiver": "^7.0.1",
     "cheerio": "^1.0.0",
     "hono": "^4.7.5",
