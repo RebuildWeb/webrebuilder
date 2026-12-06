@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import * as cheerio from 'cheerio';
 import { redactSecretText, safeFetchWithSsrf, SecurityError, type SsrfOptions } from './ssrf.js';
 
@@ -28,19 +29,41 @@ const SENSITIVE_PATH_PATTERNS = [
 ];
 
 export class OwnershipAndAbuseGuard {
-  private readonly tokens = new Map<string, VerificationToken>();
-  private readonly dailyQuota = new Map<string, { date: string; count: number }>();
+  private readonly db: DatabaseSync;
 
   constructor(
     private readonly workspacesRoot: string,
     private readonly dnsTxtResolver?: (domain: string) => Promise<string[]>
-  ) {}
+  ) {
+    fs.mkdirSync(this.workspacesRoot, { recursive: true });
+    this.db = new DatabaseSync(path.join(this.workspacesRoot, 'webrebuilder.db'));
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS verification_tokens (
+        requester_id TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        token TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        verified_at TEXT,
+        method TEXT,
+        PRIMARY KEY (requester_id, domain)
+      );
+      CREATE TABLE IF NOT EXISTS daily_quotas (
+        requester_id TEXT NOT NULL,
+        quota_date TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (requester_id, quota_date)
+      );
+    `);
+  }
 
   checkAndIncrementDailyQuota(requesterId: string, maxPerDay: number): void {
     const today = new Date().toISOString().slice(0, 10);
-    const key = `${requesterId}:${today}`;
-    const entry = this.dailyQuota.get(key) ?? { date: today, count: 0 };
-    if (entry.count >= maxPerDay) {
+    const row = this.db
+      .prepare('SELECT count FROM daily_quotas WHERE requester_id = ? AND quota_date = ?')
+      .get(requesterId, today) as { count: number } | undefined;
+
+    const current = row?.count ?? 0;
+    if (current >= maxPerDay) {
       this.appendAudit({
         requesterId,
         domain: '*',
@@ -50,27 +73,37 @@ export class OwnershipAndAbuseGuard {
       });
       throw new SecurityError(`Daily capture quota exceeded (${maxPerDay} captures/day).`);
     }
-    entry.count++;
-    this.dailyQuota.set(key, entry);
+
+    this.db
+      .prepare(
+        `INSERT INTO daily_quotas (requester_id, quota_date, count) VALUES (?, ?, 1)
+         ON CONFLICT(requester_id, quota_date) DO UPDATE SET count = count + 1`
+      )
+      .run(requesterId, today);
   }
 
   issueToken(domain: string, requesterId: string, ttlMs = 30 * 60 * 1000): VerificationToken {
     const cleanDomain = domain.toLowerCase().trim();
     const token = `rw-verify-${crypto.randomBytes(12).toString('hex')}`;
-    const record: VerificationToken = {
-      token,
-      domain: cleanDomain,
-      requesterId,
-      expiresAt: new Date(Date.now() + ttlMs).toISOString()
-    };
-    this.tokens.set(`${requesterId}:${cleanDomain}`, record);
-    return record;
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO verification_tokens (requester_id, domain, token, expires_at, verified_at, method)
+         VALUES (?, ?, ?, ?, NULL, NULL)
+         ON CONFLICT(requester_id, domain) DO UPDATE SET token = excluded.token, expires_at = excluded.expires_at, verified_at = NULL, method = NULL`
+      )
+      .run(requesterId, cleanDomain, token, expiresAt);
+
+    return { token, domain: cleanDomain, requesterId, expiresAt };
   }
 
   isDomainVerified(domain: string, requesterId: string): boolean {
-    const record = this.tokens.get(`${requesterId}:${domain.toLowerCase().trim()}`);
-    if (!record || !record.verifiedAt) return false;
-    return Date.now() <= Date.parse(record.expiresAt);
+    const cleanDomain = domain.toLowerCase().trim();
+    const row = this.db
+      .prepare('SELECT expires_at, verified_at FROM verification_tokens WHERE requester_id = ? AND domain = ?')
+      .get(requesterId, cleanDomain) as { expires_at: string; verified_at: string | null } | undefined;
+    if (!row || !row.verified_at) return false;
+    return Date.now() <= Date.parse(row.expires_at);
   }
 
   async verifyDomainOwnership(params: {
@@ -80,21 +113,39 @@ export class OwnershipAndAbuseGuard {
     ssrfOptions?: SsrfOptions;
   }): Promise<VerificationToken> {
     const cleanDomain = params.domain.toLowerCase().trim();
-    const record = this.tokens.get(`${params.requesterId}:${cleanDomain}`);
-    if (!record) {
+    const row = this.db
+      .prepare('SELECT token, expires_at FROM verification_tokens WHERE requester_id = ? AND domain = ?')
+      .get(params.requesterId, cleanDomain) as { token: string; expires_at: string } | undefined;
+
+    if (!row) {
       throw new SecurityError(`No verification token issued for ${cleanDomain}`);
     }
-    if (Date.now() > Date.parse(record.expiresAt)) {
+    if (Date.now() > Date.parse(row.expires_at)) {
       throw new SecurityError(`Verification token expired for ${cleanDomain}`);
     }
+
+    const record: VerificationToken = {
+      token: row.token,
+      domain: cleanDomain,
+      requesterId: params.requesterId,
+      expiresAt: row.expires_at
+    };
+
+    const markVerified = (method: VerificationToken['method']) => {
+      const verifiedAt = new Date().toISOString();
+      this.db
+        .prepare('UPDATE verification_tokens SET verified_at = ?, method = ? WHERE requester_id = ? AND domain = ?')
+        .run(verifiedAt, method ?? null, params.requesterId, cleanDomain);
+      record.verifiedAt = verifiedAt;
+      if (method) record.method = method;
+    };
 
     // 1. Check DNS TXT if resolver provided
     if (this.dnsTxtResolver) {
       try {
         const txtRecords = await this.dnsTxtResolver(`_rebuildweb.${cleanDomain}`);
         if (txtRecords.some((r) => r.includes(record.token))) {
-          record.verifiedAt = new Date().toISOString();
-          record.method = 'dns-txt';
+          markVerified('dns-txt');
           this.appendAudit({ requesterId: params.requesterId, domain: cleanDomain, action: 'verify_dns_txt', status: 'allowed' });
           return record;
         }
@@ -110,8 +161,7 @@ export class OwnershipAndAbuseGuard {
       const wellKnownUrl = new URL('/.well-known/rebuildweb-verify.txt', baseOrigin).toString();
       const res = await safeFetchWithSsrf(wellKnownUrl, params.ssrfOptions);
       if (res.response.ok && res.bodyBuffer.toString('utf8').includes(record.token)) {
-        record.verifiedAt = new Date().toISOString();
-        record.method = 'well-known';
+        markVerified('well-known');
         this.appendAudit({ requesterId: params.requesterId, domain: cleanDomain, action: 'verify_well_known', status: 'allowed' });
         return record;
       }
@@ -124,8 +174,7 @@ export class OwnershipAndAbuseGuard {
       const res = await safeFetchWithSsrf(baseOrigin, params.ssrfOptions);
       const html = res.bodyBuffer.toString('utf8');
       if (html.includes(`name="rebuildweb-verify"`) && html.includes(record.token)) {
-        record.verifiedAt = new Date().toISOString();
-        record.method = 'meta-tag';
+        markVerified('meta-tag');
         this.appendAudit({ requesterId: params.requesterId, domain: cleanDomain, action: 'verify_meta_tag', status: 'allowed' });
         return record;
       }
