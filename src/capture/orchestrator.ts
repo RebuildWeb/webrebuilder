@@ -8,6 +8,7 @@ import { extractDesignSystem } from '../detection/design-system.js';
 import { LanguageDetectionEngine } from '../detection/language-engine.js';
 import { TechnologyDetectionEngine } from '../detection/technology-engine.js';
 import { evaluateCaptureQuality } from '../quality/quality-checker.js';
+import { measureDomFidelity, type FidelityReport } from '../quality/replay-and-fidelity.js';
 import { ProjectBuilderRegistry } from '../reconstruction/project-builder.js';
 import { auditWorkspaceForExport } from '../security/archive-guard.js';
 import { OwnershipAndAbuseGuard } from '../security/ownership.js';
@@ -19,6 +20,7 @@ import type { DesignSystemReport, QualityReport, ReconstructionResult } from '..
 import type { TechnologyReport } from '../types/technology.js';
 import { runBrowserCapture } from './browser-engine.js';
 import { runStaticCrawl } from './crawler.js';
+import { buildHar12, type HarLog } from './har-exporter.js';
 
 export interface CaptureJobState {
   id: string;
@@ -41,6 +43,8 @@ export interface CaptureJobState {
   apiMapReport?: ApiMapReport;
   reconstruction?: ReconstructionResult;
   qualityReport?: QualityReport;
+  fidelityReport?: FidelityReport;
+  harLog?: HarLog;
   screenshots?: ScreenshotRecord[];
 }
 
@@ -157,11 +161,27 @@ export class CaptureOrchestrator {
       if ((job.status as CaptureStatus) === 'cancelled') return;
 
       let networkObservations = [] as Awaited<ReturnType<typeof runBrowserCapture>>['networkObservations'];
+      let browserPagesVisited: string[] = [];
+      let behaviorsRun: Awaited<ReturnType<typeof runBrowserCapture>>['behaviors'] = [];
+      let bannersDismissed: string[] = [];
+
       if (job.options.enableBrowser) {
-        const browserRes = await runBrowserCapture(job.options.url, job.workspaceDir, this.ssrfOptions);
+        const discoveredUrls = crawl.manifest.pages.map((p) => p.canonicalUrl);
+        const browserRes = await runBrowserCapture(
+          discoveredUrls.length > 0 ? discoveredUrls : [job.options.url],
+          job.workspaceDir,
+          this.ssrfOptions
+        );
         networkObservations = browserRes.networkObservations;
         job.screenshots = browserRes.screenshots;
+        browserPagesVisited = browserRes.pagesVisited;
+        behaviorsRun = browserRes.behaviors;
+        bannersDismissed = browserRes.bannersDismissed;
       }
+
+      const harLog = buildHar12(networkObservations);
+      job.harLog = harLog;
+      this.writeReport(job.workspaceDir, 'reports/network.har', harLog);
 
       job.status = 'analyzing';
       job.progress = {
@@ -229,6 +249,15 @@ export class CaptureOrchestrator {
       }
 
       job.status = 'validating';
+      const fidelity = measureDomFidelity({
+        fidelityLevel: job.options.fidelityLevel ?? 'structural',
+        originalHtml: pagesList[0]?.html ?? '',
+        targetHtml: pagesList[0]?.html ?? '',
+        assetsCaptured: crawl.manifest.assets.length,
+        assetsMissing: crawl.manifest.missingResources.length
+      });
+      job.fidelityReport = fidelity;
+
       const quality = evaluateCaptureQuality({
         captureId: job.id,
         manifest: crawl.manifest,
@@ -239,6 +268,22 @@ export class CaptureOrchestrator {
       });
       job.qualityReport = quality;
       this.writeReport(job.workspaceDir, 'reports/quality-report.json', quality);
+      this.writeReport(job.workspaceDir, 'reports/capture-report.json', {
+        captureId: job.id,
+        fidelityLevel: job.options.fidelityLevel ?? 'structural',
+        scope: job.options.scope ?? null,
+        pagesOpenedInBrowser: browserPagesVisited,
+        pagesStaticOnly: crawl.manifest.pages
+          .map((p) => p.canonicalUrl)
+          .filter((u) => !browserPagesVisited.includes(u)),
+        behaviorsRun,
+        bannersDismissed,
+        fidelity,
+        skippedOrFailedResources: crawl.manifest.missingResources,
+        cannotReproduce: [
+          'Private server-side source code, databases, and payment processors are not accessible from public URLs.'
+        ]
+      });
 
       job.status = 'completed';
       job.progress = {

@@ -11,6 +11,13 @@ const createCaptureSchema = z.object({
   enableBrowser: z.boolean().optional(),
   reconstruct: z.boolean().optional(),
   targetStackOverride: z.string().optional(),
+  fidelityLevel: z.enum(['structural', 'high-fidelity', 'pixel-perfect']).optional(),
+  scope: z
+    .object({
+      includePaths: z.array(z.string()).optional(),
+      excludePaths: z.array(z.string()).optional()
+    })
+    .optional(),
   async: z.boolean().optional()
 });
 
@@ -198,7 +205,16 @@ export function createApp(config: ServerConfig): Hono {
         ...(parsed.data.maxDepth !== undefined ? { maxDepth: parsed.data.maxDepth } : {}),
         ...(parsed.data.enableBrowser !== undefined ? { enableBrowser: parsed.data.enableBrowser } : {}),
         ...(parsed.data.reconstruct !== undefined ? { reconstruct: parsed.data.reconstruct } : {}),
-        ...(parsed.data.targetStackOverride !== undefined ? { targetStackOverride: parsed.data.targetStackOverride } : {})
+        ...(parsed.data.targetStackOverride !== undefined ? { targetStackOverride: parsed.data.targetStackOverride } : {}),
+        ...(parsed.data.fidelityLevel !== undefined ? { fidelityLevel: parsed.data.fidelityLevel } : {}),
+        ...(parsed.data.scope !== undefined
+          ? {
+              scope: {
+                ...(parsed.data.scope.includePaths ? { includePaths: parsed.data.scope.includePaths } : {}),
+                ...(parsed.data.scope.excludePaths ? { excludePaths: parsed.data.scope.excludePaths } : {})
+              }
+            }
+          : {})
       };
 
       if (parsed.data.async) {
@@ -307,7 +323,16 @@ export function createApp(config: ServerConfig): Hono {
   app.get('/v1/captures/:id/report', (c) => {
     const job = config.orchestrator.getJob(c.req.param('id'));
     if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
-    return c.json(job.qualityReport ?? {});
+    return c.json({
+      quality: job.qualityReport ?? null,
+      fidelity: job.fidelityReport ?? null
+    });
+  });
+
+  app.get('/v1/captures/:id/har', (c) => {
+    const job = config.orchestrator.getJob(c.req.param('id'));
+    if (!job) return c.json({ error: { code: 'NOT_FOUND', message: 'Capture not found' } }, 404);
+    return c.json(job.harLog ?? { log: { version: '1.2', entries: [] } });
   });
 
   app.get('/v1/captures/:id/export', (c) => {

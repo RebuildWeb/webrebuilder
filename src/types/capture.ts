@@ -9,6 +9,8 @@ export type CaptureStatus =
   | 'failed'
   | 'cancelled';
 
+export type FidelityLevel = 'structural' | 'high-fidelity' | 'pixel-perfect';
+
 export interface CaptureOptions {
   url: string;
   maxPages?: number;
@@ -19,6 +21,11 @@ export interface CaptureOptions {
   generateApi?: boolean;
   reconstruct?: boolean;
   targetStackOverride?: string;
+  fidelityLevel?: FidelityLevel;
+  scope?: {
+    includePaths?: string[];
+    excludePaths?: string[];
+  };
 }
 
 export interface CapturedPage {
@@ -77,6 +84,8 @@ export interface CaptureManifest {
   rootUrl: string;
   createdAt: string;
   completedAt?: string;
+  fidelityLevel?: FidelityLevel;
+  scope?: CaptureOptions['scope'];
   pages: CapturedPage[];
   assets: CapturedAsset[];
   missingResources: MissingResource[];
@@ -91,6 +100,10 @@ export interface NetworkObservation {
   responseHeaders: Record<string, string>;
   requestBodySample?: string;
   responseBodySample?: string;
+  responseBodySizeBytes?: number;
+  responseBodySha256?: string;
+  responseBodyLocalPath?: string;
+  responseBodySkippedReason?: string;
   initiator: string;
   timestamp: string;
 }

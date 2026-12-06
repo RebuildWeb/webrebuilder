@@ -20,6 +20,11 @@ interface TechnologyRule {
   id: string;
   name: string;
   category: TechnologyCategory;
+  sourceNote?: string;
+  implies?: string[];
+  requires?: string[];
+  excludes?: string[];
+  versionExtractor?: (ctx: DetectionContext) => string | undefined;
   limitations?: string[];
   signals: FingerprintSignal[];
 }
@@ -97,6 +102,8 @@ export const BUILTIN_FINGERPRINT_RULES: TechnologyRule[] = [
     id: 'nextjs',
     name: 'Next.js',
     category: 'meta_framework',
+    sourceNote: 'Public Next.js App/Pages Router builds emit /_next/static/ chunks and __NEXT_DATA__ or X-Powered-By: Next.js.',
+    implies: ['React'],
     signals: [
       { source: 'html_dom', weight: 55, description: '__NEXT_DATA__ script payload', test: (c) => anyHtml(c, /id=["']__NEXT_DATA__["']/, '__NEXT_DATA__') },
       { source: 'script_src', weight: 45, description: '/_next/static/ chunk path', test: (c) => anyScriptSrc(c, /\/_next\/static\//) },
@@ -107,6 +114,8 @@ export const BUILTIN_FINGERPRINT_RULES: TechnologyRule[] = [
     id: 'nuxt',
     name: 'Nuxt',
     category: 'meta_framework',
+    sourceNote: 'Public Nuxt builds mount #__nuxt or window.__NUXT__ and serve /_nuxt/ asset bundles.',
+    implies: ['Vue'],
     signals: [
       { source: 'html_dom', weight: 55, description: '__NUXT__ / #__nuxt root marker', test: (c) => anyHtml(c, /id=["']__nuxt["']|window\.__NUXT__/, '__nuxt') },
       { source: 'script_src', weight: 45, description: '/_nuxt/ asset path', test: (c) => anyScriptSrc(c, /\/_nuxt\//) }
@@ -217,6 +226,14 @@ export const BUILTIN_FINGERPRINT_RULES: TechnologyRule[] = [
     id: 'wordpress',
     name: 'WordPress',
     category: 'cms',
+    sourceNote: 'WordPress themes and core assets are served under /wp-content/ and /wp-includes/ and optionally declare a meta generator.',
+    versionExtractor: (c) => {
+      for (const p of c.pages) {
+        const m = p.html.match(/<meta[^>]+name=["']generator["'][^>]+content=["']WordPress\s+([0-9]+(?:\.[0-9]+)*)["']/i);
+        if (m?.[1]) return m[1];
+      }
+      return undefined;
+    },
     limitations: ['WordPress detection from public HTML/assets does not expose server-side PHP plugins or database contents.'],
     signals: [
       { source: 'html_dom', weight: 50, description: '/wp-content/ or /wp-includes/ asset paths', test: (c) => anyHtml(c, /\/wp-(content|includes)\//, '/wp-content/') },
@@ -306,9 +323,11 @@ export class LocalFingerprintDetector implements TechnologyDetector {
 
       if (evidence.length > 0) {
         const clamped = Math.min(100, score);
+        const version = rule.versionExtractor?.(context);
         results.push({
           name: rule.name,
           category: rule.category,
+          ...(version ? { version } : {}),
           confidence: clamped,
           status: classifyConfidence(clamped),
           evidence,
@@ -317,9 +336,46 @@ export class LocalFingerprintDetector implements TechnologyDetector {
       }
     }
 
+    // Apply implies / requires / excludes relationships
+    const detectedByName = new Map(results.map((r) => [r.name, r]));
+    for (const rule of this.rules) {
+      const self = detectedByName.get(rule.name);
+      if (!self) continue;
+      if (rule.requires && !rule.requires.every((req) => detectedByName.has(req))) {
+        detectedByName.delete(rule.name);
+        continue;
+      }
+      if (rule.excludes && rule.excludes.some((exc) => detectedByName.has(exc))) {
+        detectedByName.delete(rule.name);
+        continue;
+      }
+      if (rule.implies) {
+        for (const impliedName of rule.implies) {
+          if (!detectedByName.has(impliedName)) {
+            const impliedRule = this.rules.find((r) => r.name === impliedName);
+            if (impliedRule) {
+              detectedByName.set(impliedName, {
+                name: impliedRule.name,
+                category: impliedRule.category,
+                confidence: Math.min(90, self.confidence),
+                status: classifyConfidence(Math.min(90, self.confidence)),
+                evidence: [
+                  {
+                    source: 'manifest',
+                    description: `Implied by confirmed/probable ${rule.name}`
+                  }
+                ]
+              });
+            }
+          }
+        }
+      }
+    }
+    const finalResults = [...detectedByName.values()];
+
     // JavaScript is always present if any script tag or script asset exists
     if (context.scripts.length > 0 || context.pages.some((p) => /<script\b/i.test(p.html))) {
-      results.push({
+      finalResults.push({
         name: 'JavaScript',
         category: 'language',
         confidence: 95,
@@ -333,7 +389,7 @@ export class LocalFingerprintDetector implements TechnologyDetector {
       });
     }
 
-    return results.sort((a, b) => b.confidence - a.confidence);
+    return finalResults.sort((a, b) => b.confidence - a.confidence);
   }
 }
 
