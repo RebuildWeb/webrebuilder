@@ -10,7 +10,7 @@ async function main() {
   if (!command || command === '--help' || command === '-h') {
     console.log(`WebRebuilder CLI
 Usage:
-  webrebuilder capture <url> [--max-pages 10] [--max-depth 1] [--out ./workspaces] [--zip]
+  webrebuilder capture <url> [--mode analyze-only|archive|faithful-offline|editable-reconstruction] [--max-pages 10] [--max-depth 1] [--out ./workspaces] [--zip]
 `);
     process.exit(0);
   }
@@ -29,6 +29,7 @@ Usage:
 
     const maxPages = Number(getFlag('--max-pages', '10'));
     const maxDepth = Number(getFlag('--max-depth', '1'));
+    const modeFlag = getFlag('--mode', '');
     const outDir = path.resolve(getFlag('--out', './workspaces'));
     const writeZip = args.includes('--zip');
 
@@ -37,7 +38,7 @@ Usage:
       url,
       maxPages,
       maxDepth,
-      reconstruct: true
+      ...(modeFlag ? { mode: modeFlag as 'analyze-only' | 'archive' | 'faithful-offline' | 'editable-reconstruction' } : {})
     });
 
     if (job.status === 'failed') {
